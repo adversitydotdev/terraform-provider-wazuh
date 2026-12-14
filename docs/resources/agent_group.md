@@ -211,12 +211,10 @@ Provider then:
 
 ### Read
 
-`Read` is a **no-op**:
+`Read` queries `GET /agents` to detect out-of-band drift:
 
-* No additional Wazuh API request is made.
-* The resource just keeps the last known values from `Create`/`Delete`.
-
-To inspect current group membership in Wazuh, use the Wazuh API directly – this resource doesn’t try to reconcile the full set of groups for each agent.
+* In **single-agent mode** (`agent_id` set), it checks whether the agent still exists and belongs to `group_id`. If the agent was deleted or removed from `group_id` externally, Terraform clears `id` so the membership is recreated on the next apply.
+* In **bulk mode** with an explicit `agents_list`, it verifies which listed agents remain in `group_id` and updates state if any were removed externally.
 
 ---
 
@@ -281,3 +279,13 @@ In both cases, the provider:
 | `total_failed`   | int          | Number of failed items, as reported by the Wazuh API.                                                                   |
 | `error_code`     | int          | Error value from Wazuh (`0` = success, `>0` = partial/failed).                                                          |
 | `timestamp`      | string       | UTC timestamp (RFC3339) when the last operation was executed via Terraform.                                             |
+
+---
+
+## Import
+
+Import a single-agent group assignment using `agent_id:group_id`:
+
+```bash
+terraform import wazuh_agent_group.example 001:linux-servers
+```

@@ -73,7 +73,7 @@ On `terraform apply` / `tofu apply`:
    * sets `auth_token_exp_timeout` and `rbac_mode` in state based on what was sent or returned.
 
 > ⚠️ Wazuh behavior:
-> Every change to `/security/config` **revokes all existing JWT tokens**.
+> Every change to `/security/config` **revokes all existing JWT tokens**. The provider automatically invalidates its cached token and re-authenticates transparently on subsequent API requests.
 
 #### Special case: no arguments set
 
@@ -145,3 +145,13 @@ All input arguments are **optional**. If they are not set, the resource behaves 
 | `id`                     | string | Always `"security_config"`. Singleton resource ID.                                          |
 | `auth_token_exp_timeout` | number | Effective configured token expiration time in seconds (from the API or your configuration). |
 | `rbac_mode`              | string | Effective RBAC mode (`white` / `black`).                                                    |
+
+---
+
+## Import
+
+Import the singleton security configuration using the fixed ID `security_config`:
+
+```bash
+terraform import wazuh_security_config.config security_config
+```

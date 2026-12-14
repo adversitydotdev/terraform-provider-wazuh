@@ -36,7 +36,7 @@ A Terraform/OpenTofu provider to manage [Wazuh](https://wazuh.com/) resources vi
 It supports provisioning and configuration of Wazuh users and will be extended to support other objects such as hosts, templates, triggers, users etc.
 
 ## Requirements
-- Go 1.21+ (if building from source)
+- Go 1.24+ (if building from source)
 
 ## Building and Installing
 ```hcl
@@ -118,35 +118,50 @@ See our [examples](./docs/resources/) per resources in docs.
 | `wazuh_cdb_list`                           | [cdb_list.md](docs/resources/cdb_list.md)                                                      | [example](examples/cdb_list/)                        | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_decoder`                            | [decoder.md](docs/resources/decoder.md)                                                        | [example](examples/decoder/)                         | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_node_configuration`                 | [node_configuration.md](docs/resources/node_configuration.md)                                  | [example](examples/node_configuration/)              | ✅     | ✅ / ❌                             | ✅        |
-| `wazuh_node_restart`                       | [node_restart.md](docs/resources/node_restart.md)                                              | [example](examples/node_restart/)                    | ✅     | ❌ / ❌                             | ❌        |
-| `wazuh_node_analysisd_reload`              | [node_analysisd_reload.md](docs/resources/node_analysisd_reload.md)                            | [example](examples/node_analysisd_reload/)           | ✅     | ❌ / ❌                             | ❌        |
+| `wazuh_node_restart`                       | [node_restart.md](docs/resources/node_restart.md)                                              | [example](examples/node_restart/)                    | ✅     | ❌ / ❌                             | ✅        |
+| `wazuh_node_analysisd_reload`              | [node_analysisd_reload.md](docs/resources/node_analysisd_reload.md)                            | [example](examples/node_analysisd_reload/)           | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_logtest`                            | [logtest.md](docs/resources/logtest.md)                                                        | [example](examples/logtest/)                         | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_rootcheck`                          | [rootcheck.md](docs/resources/rootcheck.md)                                                    | [example](examples/rootcheck/)                       | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_syscheck`                           | [syscheck.md](docs/resources/syscheck.md)                                                      | [example](examples/syscheck/)                        | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_rule`                               | [rule.md](docs/resources/rule.md)                                                              | [example](examples/rule/)                            | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_manager_configuration`              | [manager_configuration.md](docs/resources/manager_configuration.md)                            | [example](examples/manager_configuration/)           | ✅     | ✅ / ❌                             | ✅        |
-| `wazuh_manager_restart`                    | [manager_restart.md](docs/resources/manager_restart.md)                                        | [example](examples/manager_restart/)                 | ✅     | ❌ / ❌                             | ❌        |
-| `wazuh_manager_analysisd_reload`           | `PUT /manager/analysisd/reload`                                                                | [e2e](e2e-tests/data_sources/)                       | ✅     | ❌ / ❌                             | ✅        |
-| `wazuh_agent`                              | [agent.md](docs/resources/agent.md)                                                            | [example](examples/agent/)                           | ✅     | ❌ / ❌                             | ✅        |
-| `wazuh_agent_group`                        | [agent_group.md](docs/resources/agent_group.md)                                                | [example](examples/agent_group/)                     | ✅     | ❌ / ❌                             | ✅        |
-| `wazuh_agent_node_restart`                 | [agent_node_restart.md](docs/resources/agent_node_restart.md)                                  | [example](examples/agent_node_restart/)              | ✅     | ❌ / ❌                             | ❌        |
+| `wazuh_manager_restart`                    | [manager_restart.md](docs/resources/manager_restart.md)                                        | [example](examples/manager_restart/)                 | ✅     | ❌ / ❌                             | ✅        |
+| `wazuh_manager_analysisd_reload`           | [manager_analysisd_reload.md](docs/resources/manager_analysisd_reload.md)                      | [e2e](e2e-tests/data_sources/)                       | ✅     | ❌ / ❌                             | ✅        |
+| `wazuh_agent`                              | [agent.md](docs/resources/agent.md)                                                            | [example](examples/agent/)                           | ✅     | ✅ / ❌                             | ✅        |
+| `wazuh_agent_group`                        | [agent_group.md](docs/resources/agent_group.md)                                                | [example](examples/agent_group/)                     | ✅     | ✅ / ❌                             | ✅        |
+| `wazuh_agent_node_restart`                 | [agent_node_restart.md](docs/resources/agent_node_restart.md)                                  | [example](examples/agent_node_restart/)              | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_agent_reconnect`                    | [agent_reconnect.md](docs/resources/agent_reconnect.md)                                        | [example](examples/agent_reconnect/)                 | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_agent_restart`                      | [agent_restart.md](docs/resources/agent_restart.md)                                            | [example](examples/agent_restart/)                   | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_agent_restart_group`                | [agent_restart_group.md](docs/resources/agent_restart_group.md)                                | [example](examples/agent_restart_group/)             | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_agent_upgrade`                      | [agent_upgrade.md](docs/resources/agent_upgrade.md)                                            | [example](examples/agent_upgrade/)                   | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_agent_upgrade_custom`               | [agent_upgrade_custom.md](docs/resources/agent_upgrade_custom.md)                              | [example](examples/agent_upgrade_custom/)            | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_policy`                             | [policy.md](docs/resources/policy.md)                                                          | [example](examples/policy/)                          | ✅     | ✅ / ❌                             | ✅        |
-| `wazuh_policy_role`                        | [policy_role.md](docs/resources/policy_role.md)                                                | [example](examples/security_rule_policy_role_user/)  | ✅     | ❌ / ❌                             | ✅        |
+| `wazuh_policy_role`                        | [policy_role.md](docs/resources/policy_role.md)                                                | [example](examples/security_rule_policy_role_user/)  | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_role`                               | [role.md](docs/resources/role.md)                                                              | [example](examples/role/)                            | ✅     | ✅ / ❌                             | ✅        |
-| `wazuh_role_user`                          | [role_user.md](docs/resources/role_user.md)                                                    | [example](examples/security_rule_policy_role_user/)  | ✅     | ❌ / ❌                             | ✅        |
+| `wazuh_role_user`                          | [role_user.md](docs/resources/role_user.md)                                                    | [example](examples/security_rule_policy_role_user/)  | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_security_config`                    | [security_config.md](docs/resources/security_config.md)                                        | [example](examples/security_config/)                 | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_security_rule`                      | [security_rule.md](docs/resources/security_rule.md)                                            | [example](examples/security_rule/)                   | ✅     | ✅ / ❌                             | ✅        |
-| `wazuh_security_rule_role`                 | [security_rule_role.md](docs/resources/security_rule_role.md)                                  | [example](examples/security_rule_policy_role_user/)  | ✅     | ❌ / ❌                             | ✅        |
+| `wazuh_security_rule_role`                 | [security_rule_role.md](docs/resources/security_rule_role.md)                                  | [example](examples/security_rule_policy_role_user/)  | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_user`                               | [user.md](docs/resources/user.md)                                                              | [example](examples/user/)                            | ✅     | ✅ / ❌                             | ✅        |
 
 ### Data Sources
 
-See [docs/data-sources/README.md](docs/data-sources/README.md) for all 14 supported data sources (`wazuh_agents`, `wazuh_agent`, `wazuh_agent_key`, `wazuh_groups`, `wazuh_users`, `wazuh_roles`, `wazuh_policies`, `wazuh_security_rules`, `wazuh_manager_info`, `wazuh_cluster_nodes`, `wazuh_config_validation`, `wazuh_rules`, `wazuh_decoders`, `wazuh_cdb_lists`).
+| Data Source                | Documentation                                                         | Endpoint(s)                                                    | Status | Acceptance Tests |
+|----------------------------|-----------------------------------------------------------------------|----------------------------------------------------------------|--------|------------------|
+| `wazuh_agents`             | [agents.md](docs/data-sources/agents.md)                              | `GET /agents`                                                  | ✅     | ✅               |
+| `wazuh_agent`              | [agent.md](docs/data-sources/agent.md)                                | `GET /agents`                                                  | ✅     | ✅               |
+| `wazuh_agent_key`          | [agent_key.md](docs/data-sources/agent_key.md)                        | `GET /agents/{agent_id}/key`                                   | ✅     | ✅               |
+| `wazuh_groups`             | [groups.md](docs/data-sources/groups.md)                              | `GET /groups`                                                  | ✅     | ✅               |
+| `wazuh_users`              | [users.md](docs/data-sources/users.md)                                | `GET /security/users`                                          | ✅     | ✅               |
+| `wazuh_roles`              | [roles.md](docs/data-sources/roles.md)                                | `GET /security/roles`                                          | ✅     | ✅               |
+| `wazuh_policies`           | [policies.md](docs/data-sources/policies.md)                          | `GET /security/policies`                                       | ✅     | ✅               |
+| `wazuh_security_rules`     | [security_rules.md](docs/data-sources/security_rules.md)              | `GET /security/rules`                                          | ✅     | ✅               |
+| `wazuh_manager_info`       | [manager_info.md](docs/data-sources/manager_info.md)                  | `GET /`, `GET /manager/info`                                   | ✅     | ✅               |
+| `wazuh_cluster_nodes`      | [cluster_nodes.md](docs/data-sources/cluster_nodes.md)                | `GET /cluster/nodes`                                           | ✅     | ✅               |
+| `wazuh_config_validation`  | [config_validation.md](docs/data-sources/config_validation.md)        | `GET /manager\|cluster/configuration/validation`               | ✅     | ✅               |
+| `wazuh_rules`              | [rules.md](docs/data-sources/rules.md)                                | `GET /rules`                                                   | ✅     | ✅               |
+| `wazuh_decoders`           | [decoders.md](docs/data-sources/decoders.md)                          | `GET /decoders`                                                | ✅     | ✅               |
+| `wazuh_cdb_lists`          | [cdb_lists.md](docs/data-sources/cdb_lists.md)                        | `GET /lists/files`                                             | ✅     | ✅               |
 
 
 #### ℹ️ Note on Create ⇒ Update Behavior

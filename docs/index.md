@@ -24,7 +24,7 @@ provider "wazuh" {
 
 * The **default Wazuh API port** is `55000`.
 * Authentication uses **JWT tokens**, automatically obtained by the provider via `/security/user/authenticate`.
-* Token expiration defaults to 900 seconds (15 minutes). The provider will refresh it automatically in a future release.
+* Token expiration defaults to 900 seconds (15 minutes). The provider automatically refreshes expired or revoked JWT tokens on HTTP `401` (including after `wazuh_security_config` changes) and retries transient HTTP `429` rate-limit and `500` daemon-restart (`1017`) responses with bounded backoff.
 * Use `skip_ssl_verify = true` only for local testing with self-signed certificates.
 * [Docs for change password of default user (wazuh-wui) for Wazuh API.](https://documentation.wazuh.com/current/deployment-options/docker/changing-default-password.html)
 
@@ -72,7 +72,7 @@ export WAZUH_SKIP_SSL_VERIFY=true
 | Resource                                       | Status                                                                |
 |------------------------------------------------|-----------------------------------------------------------------------|
 | `wazuh_group`                                  | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
-| `wazuh_configuration`                          | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_group_configuration`                    | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_active_response`                        | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_event`                                  | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_cdb_list`                               | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
@@ -86,6 +86,7 @@ export WAZUH_SKIP_SSL_VERIFY=true
 | `wazuh_rule`                                   | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_manager_configuration`                  | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_manager_restart`                        | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_manager_analysisd_reload`               | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_agent`                                  | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_agent_group`                            | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_agent_node_restart`                     | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
@@ -102,6 +103,24 @@ export WAZUH_SKIP_SSL_VERIFY=true
 | `wazuh_security_rule`                          | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_security_rule_role`                     | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 | `wazuh_user`                                   | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+
+## 🔍 Supported Data Sources
+| Data Source                                    | Status                                                                |
+|------------------------------------------------|-----------------------------------------------------------------------|
+| `wazuh_agents`                                 | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_agent`                                  | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_agent_key`                              | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_groups`                                 | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_users`                                  | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_roles`                                  | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_policies`                               | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_security_rules`                         | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_manager_info`                           | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_cluster_nodes`                          | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_config_validation`                      | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_rules`                                  | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_decoders`                               | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
+| `wazuh_cdb_lists`                              | ![Done](https://img.shields.io/badge/status-done-brightgreen)        |
 
 ---
 

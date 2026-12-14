@@ -139,6 +139,7 @@ If the agent exists, the response looks like:
 Values are mapped back to:
 
 * `agent_id`, `name`, `ip`, `register_ip`, `status`, `manager`, `version`, `node_name`.
+* If `key` is not already in state (for example after `terraform import`), the provider also calls `GET /agents/{agent_id}/key` to hydrate `key`.
 
 If the agent is not found (404 or empty `affected_items`), the provider clears the Terraform ID → resource is considered **destroyed externally**.
 
@@ -196,4 +197,14 @@ So you can control whether the agent is **soft-deleted** or **purged from keysto
 | `manager`     | string | Manager hostname where the agent is connected.                              |
 | `version`     | string | Agent version string.                                                       |
 | `node_name`   | string | Cluster node name the agent is attached to (if running in clustered setup). |
-| `key`         | string | Shared key returned by Wazuh on create (if available). Sensitive.           |
+| `key`         | string | Shared key returned by Wazuh on create or hydrated via `GET /agents/{agent_id}/key` on read/import. Sensitive. |
+
+---
+
+## Import
+
+Import an existing agent by its numeric `agent_id` (e.g. `001`):
+
+```bash
+terraform import wazuh_agent.example 001
+```

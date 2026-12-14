@@ -151,12 +151,10 @@ The resource:
 
 ### Read
 
-The `Read` operation typically:
+`Read` queries `GET /security/roles?role_ids=<role_id>` to verify the managed `rule_ids` remain linked to the role:
 
-* Uses `GET /security/rules?rule_ids=...` and/or provider logic to validate the mapping
-* If the role or referenced rules no longer exist, the resource is cleared from state.
-
-(The exact behavior depends on implementation, but from Terraform perspective it’s treated as a “mapping” that can disappear.)
+* If the role no longer exists or none of the managed security rules remain linked, `id` is cleared so Terraform recreates the binding.
+* If a subset of managed security rules was unlinked externally, `rule_ids` is updated in state to trigger drift remediation.
 
 ### Delete
 
@@ -209,3 +207,13 @@ Wazuh responds with something like:
 | `id`       | string       | Internal ID of this role–security-rule relationship (provider-managed). |
 | `role_id`  | number       | The role ID this mapping is associated with.                            |
 | `rule_ids` | list(number) | The list of security rule IDs linked to the role.                       |
+
+---
+
+## Import
+
+Import an existing role-to-security-rules mapping using `role_id:rule_id1,rule_id2`:
+
+```bash
+terraform import wazuh_security_rule_role.readonly_security_rule 100:101,102
+```
