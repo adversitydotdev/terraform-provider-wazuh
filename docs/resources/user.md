@@ -8,7 +8,7 @@ It allows you to:
 
 * **Create** API users (`POST /security/users`)
 * **Read** user details by `user_id` (`GET /security/users?user_ids=...`)
-* **Update** user passwords (`PUT /security/users/{user_id}`)
+* **Update** user passwords (`PUT /security/users/{user_id}`) and `allow_run_as` (`PUT /security/users/{user_id}/run_as`)
 * **Delete** users (`DELETE /security/users?user_ids=...`)
 * **Import** existing users into Terraform state
 
@@ -22,8 +22,9 @@ This is ideal for managing Wazuh API access in a GitOps-friendly and auditable w
 
 ```hcl
 resource "wazuh_user" "api_user" {
-  username = "tf_api_user"
-  password = "pa$$w0rd123!"
+  username     = "tf_api_user"
+  password     = "pa$$w0rd123!"
+  allow_run_as = true
 }
 ```
 
@@ -110,31 +111,12 @@ GET /security/users?user_ids=<user_id>&limit=1
 
 ---
 
-### Update – `PUT /security/users/{user_id}`
+### Update – `PUT /security/users/{user_id}` and `PUT /security/users/{user_id}/run_as`
 
-Only the **password** is updatable.
+Both **`password`** and **`allow_run_as`** can be updated in place without recreating the user:
 
-If you change `password` in your Terraform configuration:
-
-```hcl
-resource "wazuh_user" "api_user" {
-  username = "tf_api_user"
-  password = "newSuperSecurePa$$w0rd!"
-}
-```
-
-then the provider calls:
-
-```http
-PUT /security/users/{user_id}
-Content-Type: application/json
-
-{
-  "password": "newSuperSecurePa$$w0rd!"
-}
-```
-
-* HTTP status code is used to determine success.
+* Changing `password` calls `PUT /security/users/{user_id}` with the new password.
+* Changing `allow_run_as` calls `PUT /security/users/{user_id}/run_as?allow_run_as=<true|false>`.
 * No username changes are allowed – `username` is **ForceNew** (change => recreate).
 
 ---
@@ -155,18 +137,20 @@ To delete multiple users at once, just define more `wazuh_user` resources.
 
 ## Arguments Reference
 
-| Name       | Type   | Required    | ForceNew | Description                                                                                                             |
-| ---------- | ------ | ----------- | -------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `username` | string | ✅ **Yes**  | ✅ Yes    | Wazuh API username (4–64 characters). Changing this forces a new resource (user recreation).                           |
-| `password` | string | ✅ **Yes**  | ❌ No     | Password for the Wazuh API user. Required on create. Changing this updates the existing user's password. **Sensitive**.|
+| Name           | Type   | Required   | ForceNew | Description                                                                                                              |
+| -------------- | ------ | ---------- | -------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `username`     | string | ✅ **Yes** | ✅ Yes   | Wazuh API username (4–64 characters). Changing this forces a new resource (user recreation).                             |
+| `password`     | string | ✅ **Yes** | ❌ No    | Password for the Wazuh API user. Required on create. Changing this updates the existing user's password. **Sensitive**.  |
+| `allow_run_as` | bool   | ❌ No      | ❌ No    | Whether the user is allowed to log in using an authorization context (`run_as`). Default: `false`.                       |
 
 ---
 
 ## Attributes Reference
 
-| Name       | Type   | Description                                                                  |
-| ---------- | ------ | ---------------------------------------------------------------------------- |
-| `id`       | string | Terraform resource ID. Equals the Wazuh numeric `user_id`.                   |
-| `user_id`  | string | Numeric Wazuh user ID (e.g. `"3"`). Same value as `id`.                      |
-| `username` | string | Username of the Wazuh API user.                                              |
-| `password` | string | Password known to Terraform (never read back from the Wazuh API). Sensitive. |
+| Name           | Type   | Description                                                                  |
+| -------------- | ------ | ---------------------------------------------------------------------------- |
+| `id`           | string | Terraform resource ID. Equals the Wazuh numeric `user_id`.                   |
+| `user_id`      | string | Numeric Wazuh user ID (e.g. `"3"`). Same value as `id`.                      |
+| `username`     | string | Username of the Wazuh API user.                                              |
+| `allow_run_as` | bool   | Whether the user is allowed to log in using an authorization context.        |
+| `password`     | string | Password known to Terraform (never read back from the Wazuh API). Sensitive. |

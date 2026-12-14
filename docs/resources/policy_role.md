@@ -140,11 +140,12 @@ The provider then:
 * stores `role_id` and `policy_ids` in state,
 * sets `id` (usually derived from `role_id` + hash of `policy_ids`).
 
-### Read – No-op
+### Read – Drift Detection
 
-This resource represents a **relationship / side-effect**, not a full object with a dedicated `GET` endpoint.
+`Read` queries `GET /security/roles?role_ids=<role_id>` and verifies that the managed `policy_ids` are still linked to the role:
 
-So the `Read` step is effectively a **no-op** and just keeps current state (no extra API call).
+* If the role no longer exists or none of the managed policies remain linked, `id` is cleared so Terraform recreates the binding.
+* If a subset of managed policies was unlinked externally, `policy_ids` is updated in state to trigger drift remediation.
 
 ### Delete – Remove Policies from Role
 
@@ -179,3 +180,13 @@ The **role** and the **policy objects themselves** are **not** deleted – only 
 | `role_id`    | string       | Role ID used in the relation.                                   |
 | `policy_ids` | list(number) | List of policy IDs linked to the role.                          |
 | `position`   | number       | Position value (if set).                                        |
+
+---
+
+## Import
+
+Import an existing role-to-policies mapping using `role_id:policy_id1,policy_id2`:
+
+```bash
+terraform import wazuh_policy_role.readonly_policy 100:101,102
+```

@@ -98,13 +98,14 @@ The resource then stores:
 
 ### Read
 
-The `Read` operation is effectively a **no-op**:
+`Read` queries `GET /security/users?user_ids=<user_id>` to detect drift:
 
-* It does **not** re-query Wazuh for current role mappings.
-* It keeps the information stored from the last `Create`.
+* If the user no longer exists or none of the managed `role_ids` remain assigned, Terraform clears `id` so the binding is recreated on the next apply.
+* If a subset of managed `role_ids` was removed out of band, `role_ids` is updated in state so Terraform plans an in-place update to restore them.
 
-> If roles are modified outside Terraform, state may become out of sync.
-> In that case, re-apply your desired configuration via Terraform.
+### Update
+
+Changing `role_ids` or `position` updates the user's role assignments in place by calling `POST /security/users/{user_id}/roles` for newly added roles and `DELETE /security/users/{user_id}/roles` for removed roles.
 
 ### Delete
 
@@ -122,13 +123,11 @@ After a successful delete, the resource is removed from Terraform state.
 
 ## Arguments Reference
 
-| Name       | Type         | Required    | ForceNew | Description                                                                                                                     |
-| ---------- | ------------ | ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `user_id`  | string / int | ✅ **Yes**   | ✅ Yes    | Wazuh user ID to which the roles will be assigned. Changing this forces a new resource.                                         |
-| `role_ids` | list(number) | ✅ **Yes**   | ✅ Yes    | List of Wazuh role IDs to link to the user. Changing the set of roles forces a new resource (removal of old + creation of new). |
-| `position` | number       | 🚫 optional | ✅ Yes    | Optional *security position* for the roles/policies. Changing this forces a new resource.                                       |
-
-> ℹ️ All arguments are **ForceNew** – changing them will destroy and recreate the mapping, which means **roles will be re-linked according to the new config**.
+| Name       | Type         | Required    | ForceNew | Description                                                                                                          |
+| ---------- | ------------ | ----------- | -------- | -------------------------------------------------------------------------------------------------------------------- |
+| `user_id`  | string       | ✅ **Yes**   | ✅ Yes    | Wazuh user ID to which the roles will be assigned. Changing this forces a new resource.                              |
+| `role_ids` | list(string) | ✅ **Yes**   | ❌ No     | List of Wazuh role IDs to link to the user. Updated in place when roles are added or removed.                        |
+| `position` | number       | 🚫 optional | ❌ No     | Optional *security position* for the roles/policies.                                                                 |
 
 ---
 
@@ -145,3 +144,13 @@ After a successful delete, the resource is removed from Terraform state.
 | `total_failed`   | int    | Number of failed items reported by the API.                                                         |
 | `error_code`     | int    | Raw error code from the Wazuh API response (`0` = success, `>0` indicates partial or full failure). |
 | `timestamp`      | string | UTC timestamp (RFC3339) when the mapping was last applied via Terraform.                            |
+
+---
+
+## Import
+
+Import an existing user-to-roles mapping using `user_id:role_id1,role_id2`:
+
+```bash
+terraform import wazuh_role_user.user_roles 101:100,102
+```
