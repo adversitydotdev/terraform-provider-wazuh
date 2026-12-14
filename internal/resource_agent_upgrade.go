@@ -1,13 +1,8 @@
 package internal
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -15,17 +10,15 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// resourceAgentUpgrade models an action that upgrades agents using a WPK file
-// from the online repository via PUT /agents/upgrade.
+// resourceAgentUpgrade upgrades agents using a WPK file from the online
+// repository via PUT /agents/upgrade.
 func resourceAgentUpgrade() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceAgentUpgradeCreate,
 		ReadContext:   resourceAgentUpgradeRead,
-		// No Update – it's a one-shot action
 		DeleteContext: resourceAgentUpgradeDelete,
 
 		Schema: map[string]*schema.Schema{
-			// Required according to the API: agents_list (comma-separated list or "all")
 			"agents_list": {
 				Type:        schema.TypeList,
 				Required:    true,
@@ -33,8 +26,6 @@ func resourceAgentUpgrade() *schema.Resource {
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "List of agent IDs to upgrade (e.g. [\"001\", \"002\"]) or the keyword \"all\" to select all agents.",
 			},
-
-			// Optional upgrade options
 			"wpk_repo": {
 				Type:        schema.TypeString,
 				Optional:    true,
@@ -65,8 +56,6 @@ func resourceAgentUpgrade() *schema.Resource {
 				ForceNew:    true,
 				Description: "Package type to use for the upgrade (e.g. \"rpm\" or \"deb\"). By default, the manager infers this.",
 			},
-
-			// Computed API response
 			"message": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -93,16 +82,8 @@ func resourceAgentUpgrade() *schema.Resource {
 				Description: "List of affected agents and their corresponding upgrade task IDs.",
 				Elem: &schema.Resource{
 					Schema: map[string]*schema.Schema{
-						"agent": {
-							Type:        schema.TypeString,
-							Computed:    true,
-							Description: "Agent ID.",
-						},
-						"task_id": {
-							Type:        schema.TypeInt,
-							Computed:    true,
-							Description: "Task ID of the created upgrade task.",
-						},
+						"agent":   {Type: schema.TypeString, Computed: true, Description: "Agent ID."},
+						"task_id": {Type: schema.TypeInt, Computed: true, Description: "Task ID of the created upgrade task."},
 					},
 				},
 			},
@@ -115,20 +96,28 @@ func resourceAgentUpgrade() *schema.Resource {
 	}
 }
 
-// Create: send upgrade request via PUT /agents/upgrade
+func flattenUpgradeTasks(rawItems []json.RawMessage) []map[string]interface{} {
+	ai := make([]map[string]interface{}, 0, len(rawItems))
+	for _, raw := range rawItems {
+		var item struct {
+			Agent  string `json:"agent"`
+			TaskID int    `json:"task_id"`
+		}
+		if json.Unmarshal(raw, &item) == nil {
+			ai = append(ai, map[string]interface{}{
+				"agent":   item.Agent,
+				"task_id": item.TaskID,
+			})
+		}
+	}
+	return ai
+}
+
 func resourceAgentUpgradeCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
-	urlStr := fmt.Sprintf("%s/agents/upgrade", client.Endpoint)
-
-	query := url.Values{}
-
-	// agents_list is required (list of IDs or keyword "all")
 	rawAgents := d.Get("agents_list").([]interface{})
-	if len(rawAgents) == 0 {
-		return diag.Errorf("agents_list must contain at least one value (agent ID or \"all\")")
-	}
 	agents := make([]string, 0, len(rawAgents))
 	for _, r := range rawAgents {
 		if s, ok := r.(string); ok && strings.TrimSpace(s) != "" {
@@ -138,113 +127,49 @@ func resourceAgentUpgradeCreate(ctx context.Context, d *schema.ResourceData, met
 	if len(agents) == 0 {
 		return diag.Errorf("agents_list must contain at least one non-empty value")
 	}
-	query.Set("agents_list", strings.Join(agents, ","))
 
+	req := client.API.AgentsAPI.
+		ApiControllersAgentControllerPutUpgradeAgents(ctx).
+		AgentsList(agents)
 	if v, ok := d.GetOk("wpk_repo"); ok {
-		query.Set("wpk_repo", v.(string))
+		req = req.WpkRepo(v.(string))
 	}
 	if v, ok := d.GetOk("upgrade_version"); ok {
-		query.Set("upgrade_version", v.(string))
+		req = req.UpgradeVersion(v.(string))
 	}
 	if v, ok := d.GetOk("package_type"); ok {
-		query.Set("package_type", v.(string))
+		req = req.PackageType(v.(string))
 	}
-	if v, ok := d.GetOkExists("use_http"); ok {
-		if v.(bool) {
-			query.Set("use_http", "true")
-		} else {
-			query.Set("use_http", "false")
-		}
+	if d.Get("use_http").(bool) {
+		req = req.UseHttp(true)
 	}
-	if v, ok := d.GetOkExists("force"); ok {
-		if v.(bool) {
-			query.Set("force", "true")
-		} else {
-			query.Set("force", "false")
-		}
+	if d.Get("force").(bool) {
+		req = req.Force(true)
 	}
 
-	if q := query.Encode(); q != "" {
-		urlStr = urlStr + "?" + q
+	_, httpResp, err := req.Execute()
+	env, envErr := readActionEnvelope("upgrade agents", httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
 	}
 
-	// Some endpoints accept empty body; we send {} for consistency
-	bodyBytes, err := json.Marshal(map[string]interface{}{})
-	if err != nil {
-		return diag.FromErr(err)
-	}
+	_ = d.Set("message", env.Message)
+	_ = d.Set("total_affected", env.Data.TotalAffected)
+	_ = d.Set("total_failed", env.Data.TotalFailed)
+	_ = d.Set("error_code", env.Error)
+	_ = d.Set("affected_items", flattenUpgradeTasks(env.Data.AffectedItems))
 
-	req, err := http.NewRequestWithContext(ctx, "PUT", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to upgrade agents: status %d, body: %s", resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Data struct {
-			AffectedItems []struct {
-				Agent  string `json:"agent"`
-				TaskID int    `json:"task_id"`
-			} `json:"affected_items"`
-			TotalAffected int `json:"total_affected_items"`
-			TotalFailed   int `json:"total_failed_items"`
-		} `json:"data"`
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-
-	_ = json.Unmarshal(respBody, &result)
-
-	_ = d.Set("message", result.Message)
-	_ = d.Set("total_affected", result.Data.TotalAffected)
-	_ = d.Set("total_failed", result.Data.TotalFailed)
-	_ = d.Set("error_code", result.Error)
-
-	// Flatten affected_items into []map[string]interface{}
-	ai := make([]map[string]interface{}, 0, len(result.Data.AffectedItems))
-	for _, item := range result.Data.AffectedItems {
-		ai = append(ai, map[string]interface{}{
-			"agent":   item.Agent,
-			"task_id": item.TaskID,
-		})
-	}
-	_ = d.Set("affected_items", ai)
-
-	t := time.Now().UTC()
-	_ = d.Set("timestamp", t.Format(time.RFC3339))
-
-	// Unique ID: timestamp-based
-	d.SetId(t.Format("20060102T150405Z"))
-
+	now := time.Now().UTC()
+	_ = d.Set("timestamp", now.Format(time.RFC3339))
+	d.SetId(now.Format("20060102T150405Z"))
 	return diags
 }
 
-// Read: no-op – one-shot action
 func resourceAgentUpgradeRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
+	return nil
 }
 
-// Delete: state-only, no API call
 func resourceAgentUpgradeDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
 	d.SetId("")
-	return diags
+	return nil
 }

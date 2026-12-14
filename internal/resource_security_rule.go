@@ -1,24 +1,22 @@
 package internal
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"strconv"
 	"strings"
 
+	wasabi "github.com/adversitydotdev/wasabi/v4"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 // resourceSecurityRule manages Wazuh security rules via:
-//   - POST   /security/rules        (Create)
-//   - GET    /security/rules        (Read by rule_ids / search)
-//   - PUT    /security/rules/{id}   (Update)
-//   - DELETE /security/rules        (Delete by rule_ids)
+//   - POST   /security/rules
+//   - GET    /security/rules
+//   - PUT    /security/rules/{id}
+//   - DELETE /security/rules
 func resourceSecurityRule() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceSecurityRuleCreate,
@@ -31,29 +29,16 @@ func resourceSecurityRule() *schema.Resource {
 		},
 
 		Schema: map[string]*schema.Schema{
-			// ---- Inputs ----
-
 			"name": {
 				Type:        schema.TypeString,
 				Required:    true,
 				Description: "Security rule name (<= 64 characters).",
 			},
-
-			// We store the rule body as a JSON string in Terraform.
-			// Example:
-			// rule = jsonencode({
-			//   MATCH = {
-			//     definition = "normalRule"
-			//   }
-			// })
 			"rule": {
 				Type:        schema.TypeString,
 				Required:    true,
 				Description: "JSON-encoded security rule body as expected by the Wazuh API.",
 			},
-
-			// ---- Computed ----
-
 			"rule_id": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -63,7 +48,6 @@ func resourceSecurityRule() *schema.Resource {
 	}
 }
 
-// Create: POST /security/rules
 func resourceSecurityRuleCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 
@@ -77,324 +61,184 @@ func resourceSecurityRuleCreate(ctx context.Context, d *schema.ResourceData, met
 		return diag.Errorf("rule must not be empty (JSON string expected)")
 	}
 
-	// Parse rule JSON string into a generic object for the API body
-	var ruleBody interface{}
+	var ruleBody map[string]interface{}
 	if err := json.Unmarshal([]byte(ruleStr), &ruleBody); err != nil {
 		return diag.Errorf("invalid rule JSON: %v", err)
 	}
 
-	payload := map[string]interface{}{
-		"name": name,
-		"rule": ruleBody,
-	}
-
-	bodyBytes, err := json.Marshal(payload)
+	reqBody := *wasabi.NewSecurityRulesRequest(name, ruleBody)
+	res, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerAddRule(ctx).
+		SecurityRulesRequest(reqBody).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
+		return diag.FromErr(apiError(fmt.Sprintf("create Wazuh security rule '%s'", name), httpResp, err))
 	}
 
-	urlStr := fmt.Sprintf("%s/security/rules", client.Endpoint)
-
-	req, err := http.NewRequestWithContext(ctx, "POST", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
+	ruleID := ""
+	if res != nil && res.Data != nil && len(res.Data.GetAffectedItems()) > 0 {
+		if id := res.Data.GetAffectedItems()[0].GetId(); id > 0 {
+			ruleID = strconv.Itoa(int(id))
+		}
 	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to create security rule '%s': status %d, body: %s", name, resp.StatusCode, string(respBody))
-	}
-
-	// The create endpoint does NOT return rule_id directly.
-	// We need to look it up via GET /security/rules?search=<name>
-	ruleID, err := lookupSecurityRuleIDByName(ctx, client, name)
-	if err != nil {
-		return diag.FromErr(err)
+	if ruleID == "" {
+		var lookupErr error
+		ruleID, lookupErr = lookupSecurityRuleIDByName(ctx, client, name)
+		if lookupErr != nil {
+			return diag.FromErr(lookupErr)
+		}
 	}
 
 	d.SetId(ruleID)
 	_ = d.Set("rule_id", ruleID)
-
-	// Sync from API (name + rule) if possible
 	return resourceSecurityRuleRead(ctx, d, meta)
 }
 
-// Read: GET /security/rules?rule_ids=<id>
 func resourceSecurityRuleRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
-	id := d.Id()
+	id := strings.TrimSpace(d.Id())
 	if id == "" {
 		return diags
 	}
 
-	urlStr := fmt.Sprintf("%s/security/rules", client.Endpoint)
-
-	q := url.Values{}
-	q.Set("rule_ids", id)
-	q.Set("limit", "1")
-
-	if enc := q.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	res, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerGetRules(ctx).
+		RuleIds([]string{id}).
+		Limit(1).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
+		if isNotFoundResponse(httpResp, err) {
+			d.SetId("")
+			return diags
+		}
+		return diag.FromErr(apiError(fmt.Sprintf("read Wazuh security rule '%s'", id), httpResp, err))
 	}
 
-	if resp.StatusCode == http.StatusNotFound {
-		// Rule no longer exists
-		d.SetId("")
-		return diags
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to read security rule '%s': status %d, body: %s", id, resp.StatusCode, string(body))
-	}
-
-	var result struct {
-		Data struct {
-			AffectedItems []struct {
-				ID   int         `json:"id"`
-				Name string      `json:"name"`
-				Rule interface{} `json:"rule"`
-			} `json:"affected_items"`
-			TotalAffected int `json:"total_affected_items"`
-		} `json:"data"`
-		Error int `json:"error"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return diag.Errorf("failed to parse security rule read response: %v", err)
-	}
-
-	if result.Error != 0 || result.Data.TotalAffected == 0 || len(result.Data.AffectedItems) == 0 {
-		// Not found / no items
+	if res == nil || res.Data == nil || len(res.Data.GetAffectedItems()) == 0 {
 		d.SetId("")
 		return diags
 	}
 
-	item := result.Data.AffectedItems[0]
-
-	_ = d.Set("rule_id", fmt.Sprintf("%d", item.ID))
-	_ = d.Set("name", item.Name)
-
-	// Re-marshal the rule object back into JSON string for the Terraform state
+	item := res.Data.GetAffectedItems()[0]
+	ruleID := strconv.Itoa(int(item.GetId()))
+	d.SetId(ruleID)
+	_ = d.Set("rule_id", ruleID)
+	_ = d.Set("name", item.GetName())
 	if item.Rule != nil {
-		if rb, err := json.Marshal(item.Rule); err == nil {
-			_ = d.Set("rule", string(rb))
+		if b, err := json.Marshal(item.Rule); err == nil {
+			_ = d.Set("rule", string(b))
 		}
 	}
 
 	return diags
 }
 
-// Update: PUT /security/rules/{rule_id}
 func resourceSecurityRuleUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 
-	id := d.Id()
+	id := strings.TrimSpace(d.Id())
 	if id == "" {
-		return diag.Errorf("cannot update security rule: missing ID")
+		return diag.Errorf("cannot update Wazuh security rule: missing ID")
 	}
 
-	name := strings.TrimSpace(d.Get("name").(string))
-	ruleStr := strings.TrimSpace(d.Get("rule").(string))
+	reqBody := *wasabi.NewSecurityRulesRequestNoRequired()
+	hasChanges := false
 
-	payload := map[string]interface{}{}
-
-	if name != "" {
-		payload["name"] = name
-	}
-
-	if ruleStr != "" {
-		var ruleBody interface{}
-		if err := json.Unmarshal([]byte(ruleStr), &ruleBody); err != nil {
-			return diag.Errorf("invalid rule JSON during update: %v", err)
+	if d.HasChange("name") {
+		name := strings.TrimSpace(d.Get("name").(string))
+		if name == "" {
+			return diag.Errorf("name must not be empty")
 		}
-		payload["rule"] = ruleBody
+		reqBody.SetName(name)
+		hasChanges = true
 	}
 
-	// At least one field must be present (API requirement)
-	if len(payload) == 0 {
-		// Nothing to update
+	if d.HasChange("rule") {
+		ruleStr := strings.TrimSpace(d.Get("rule").(string))
+		if ruleStr == "" {
+			return diag.Errorf("rule must not be empty (JSON string expected)")
+		}
+		var ruleBody map[string]interface{}
+		if err := json.Unmarshal([]byte(ruleStr), &ruleBody); err != nil {
+			return diag.Errorf("invalid rule JSON: %v", err)
+		}
+		reqBody.SetRule(ruleBody)
+		hasChanges = true
+	}
+
+	if !hasChanges {
 		return resourceSecurityRuleRead(ctx, d, meta)
 	}
 
-	bodyBytes, err := json.Marshal(payload)
+	_, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerUpdateRule(ctx, id).
+		SecurityRulesRequestNoRequired(reqBody).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
+		return diag.FromErr(apiError(fmt.Sprintf("update Wazuh security rule '%s'", id), httpResp, err))
 	}
 
-	urlStr := fmt.Sprintf("%s/security/rules/%s", client.Endpoint, id)
-
-	req, err := http.NewRequestWithContext(ctx, "PUT", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to update security rule '%s': status %d, body: %s", id, resp.StatusCode, string(respBody))
-	}
-
-	// Refresh state from API
 	return resourceSecurityRuleRead(ctx, d, meta)
 }
 
-// Delete: DELETE /security/rules?rule_ids=<id>
 func resourceSecurityRuleDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
-	id := d.Id()
+	id := strings.TrimSpace(d.Id())
 	if id == "" {
 		return diags
 	}
 
-	urlStr := fmt.Sprintf("%s/security/rules", client.Endpoint)
-
-	q := url.Values{}
-	q.Set("rule_ids", id)
-
-	if enc := q.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "DELETE", urlStr, nil)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to delete security rule '%s': status %d, body: %s", id, resp.StatusCode, string(body))
+	_, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerRemoveRules(ctx).
+		RuleIds([]string{id}).
+		Execute()
+	if err != nil && !isNotFoundResponse(httpResp, err) {
+		if _, envErr := readActionEnvelope(fmt.Sprintf("delete Wazuh security rule '%s'", id), httpResp, err); envErr != nil {
+			return diag.FromErr(envErr)
+		}
 	}
 
 	d.SetId("")
 	return diags
 }
 
-// Import: terraform import wazuh_security_rule.example 5
 func resourceSecurityRuleImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
-	// The import ID is the numeric rule_id
-	_ = d.Set("rule_id", d.Id())
+	id := strings.TrimSpace(d.Id())
+	if id == "" {
+		return nil, fmt.Errorf("import ID (rule_id) must not be empty")
+	}
+	_ = d.Set("rule_id", id)
 	return []*schema.ResourceData{d}, nil
 }
 
-// Helper: lookup rule_id by unique name via GET /security/rules?search=<name>
 func lookupSecurityRuleIDByName(ctx context.Context, client *APIClient, name string) (string, error) {
-	urlStr := fmt.Sprintf("%s/security/rules", client.Endpoint)
-
-	q := url.Values{}
-	q.Set("search", name)
-	q.Set("limit", "100")
-	if enc := q.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	res, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerGetRules(ctx).
+		Search(name).
+		Limit(100).
+		Execute()
 	if err != nil {
-		return "", err
+		return "", apiError(fmt.Sprintf("lookup Wazuh security rule '%s'", name), httpResp, err)
 	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
+	if res == nil || res.Data == nil {
+		return "", fmt.Errorf("could not find security rule with name '%s'", name)
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("failed to lookup security rule by name '%s': status %d, body: %s", name, resp.StatusCode, string(body))
-	}
-
-	var result struct {
-		Data struct {
-			AffectedItems []struct {
-				ID   int    `json:"id"`
-				Name string `json:"name"`
-			} `json:"affected_items"`
-			TotalAffected int `json:"total_affected_items"`
-		} `json:"data"`
-		Error int `json:"error"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return "", fmt.Errorf("failed to parse lookup response: %v", err)
-	}
-
-	if result.Error != 0 || result.Data.TotalAffected == 0 || len(result.Data.AffectedItems) == 0 {
-		return "", fmt.Errorf("no security rule found with name '%s'", name)
-	}
-
-	// Filter for exact name match
-	matches := []int{}
-	for _, item := range result.Data.AffectedItems {
-		if item.Name == name {
-			matches = append(matches, item.ID)
+	var matched []string
+	for _, item := range res.Data.GetAffectedItems() {
+		if item.GetName() == name {
+			matched = append(matched, strconv.Itoa(int(item.GetId())))
 		}
 	}
-
-	if len(matches) == 0 {
-		return "", fmt.Errorf("no exact security rule name match found for '%s'", name)
+	if len(matched) == 0 {
+		return "", fmt.Errorf("no security rule found with exact name '%s'", name)
 	}
-	if len(matches) > 1 {
-		return "", fmt.Errorf("multiple security rules found with name '%s', cannot determine unique rule_id", name)
+	if len(matched) > 1 {
+		return "", fmt.Errorf("multiple security rules found with name '%s'; cannot determine unique rule_id", name)
 	}
-
-	return fmt.Sprintf("%d", matches[0]), nil
+	return matched[0], nil
 }

@@ -65,7 +65,7 @@ provider "wazuh" {
 
 * The **default Wazuh API port** is `55000`.
 * Authentication uses **JWT tokens**, automatically obtained by the provider via `/security/user/authenticate`.
-* Token expiration defaults to 900 seconds (15 minutes). The provider will refresh it automatically in a future release.
+* Token expiration defaults to 900 seconds (15 minutes). The provider automatically refreshes expired or revoked JWT tokens on HTTP `401` (including after `wazuh_security_config` updates).
 * Use `skip_ssl_verify = true` only for local testing with self-signed certificates.
 
 ---
@@ -126,6 +126,7 @@ See our [examples](./docs/resources/) per resources in docs.
 | `wazuh_rule`                               | [rule.md](docs/resources/rule.md)                                                              | [example](examples/rule/)                            | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_manager_configuration`              | [manager_configuration.md](docs/resources/manager_configuration.md)                            | [example](examples/manager_configuration/)           | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_manager_restart`                    | [manager_restart.md](docs/resources/manager_restart.md)                                        | [example](examples/manager_restart/)                 | ✅     | ❌ / ❌                             | ❌        |
+| `wazuh_manager_analysisd_reload`           | `PUT /manager/analysisd/reload`                                                                | [e2e](e2e-tests/data_sources/)                       | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_agent`                              | [agent.md](docs/resources/agent.md)                                                            | [example](examples/agent/)                           | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_agent_group`                        | [agent_group.md](docs/resources/agent_group.md)                                                | [example](examples/agent_group/)                     | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_agent_node_restart`                 | [agent_node_restart.md](docs/resources/agent_node_restart.md)                                  | [example](examples/agent_node_restart/)              | ✅     | ❌ / ❌                             | ❌        |
@@ -142,6 +143,10 @@ See our [examples](./docs/resources/) per resources in docs.
 | `wazuh_security_rule`                      | [security_rule.md](docs/resources/security_rule.md)                                            | [example](examples/security_rule/)                   | ✅     | ✅ / ❌                             | ✅        |
 | `wazuh_security_rule_role`                 | [security_rule_role.md](docs/resources/security_rule_role.md)                                  | [example](examples/security_rule_policy_role_user/)  | ✅     | ❌ / ❌                             | ✅        |
 | `wazuh_user`                               | [user.md](docs/resources/user.md)                                                              | [example](examples/user/)                            | ✅     | ✅ / ❌                             | ✅        |
+
+### Data Sources
+
+See [docs/data-sources/README.md](docs/data-sources/README.md) for all 14 supported data sources (`wazuh_agents`, `wazuh_agent`, `wazuh_agent_key`, `wazuh_groups`, `wazuh_users`, `wazuh_roles`, `wazuh_policies`, `wazuh_security_rules`, `wazuh_manager_info`, `wazuh_cluster_nodes`, `wazuh_config_validation`, `wazuh_rules`, `wazuh_decoders`, `wazuh_cdb_lists`).
 
 
 #### ℹ️ Note on Create ⇒ Update Behavior

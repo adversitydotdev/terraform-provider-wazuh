@@ -1,19 +1,17 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
+	"strings"
 	"time"
 
+	wasabi "github.com/adversitydotdev/wasabi/v4"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// resourceActiveResponse defines the Terraform resource schema and CRUD operations for Wazuh active response.
+// resourceActiveResponse runs an active response command via PUT /active-response.
 func resourceActiveResponse() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceActiveResponseCreate,
@@ -62,7 +60,6 @@ func resourceActiveResponse() *schema.Resource {
 	}
 }
 
-// Create (run) the Active Response command via PUT /active-response
 func resourceActiveResponseCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
@@ -71,101 +68,51 @@ func resourceActiveResponseCreate(ctx context.Context, d *schema.ResourceData, m
 	args := expandStringList(d.Get("arguments").([]interface{}))
 	agents := expandStringList(d.Get("agents_list").([]interface{}))
 
-	payload := map[string]interface{}{
-		"command":   command,
-		"arguments": args,
+	body := wasabi.NewActiveResponseBody(command)
+	if len(args) > 0 {
+		body.SetArguments(args)
 	}
 
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	// build base URL
-	url := fmt.Sprintf("%s/active-response", client.Endpoint)
-
-	// add agents_list as query parameter (comma-separated)
+	req := client.API.ActiveResponseAPI.
+		ApiControllersActiveResponseControllerRunCommand(ctx).
+		ActiveResponseBody(*body)
 	if len(agents) > 0 {
-		url = fmt.Sprintf("%s?agents_list=%s", url, joinComma(agents))
+		req = req.AgentsList(agents)
 	}
 
-	req, err := http.NewRequest("PUT", url, bytes.NewBuffer(body))
-	if err != nil {
-		return diag.FromErr(err)
+	_, httpResp, err := req.Execute()
+	env, envErr := readActionEnvelope(fmt.Sprintf("execute active response '%s'", command), httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
+	}
+	if env.Error != 0 {
+		return diag.Errorf("Wazuh API returned error %d while executing active response '%s': %s", env.Error, command, env.Message)
 	}
 
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to execute active response '%s': status %d, body: %s", command, resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-		Data    struct {
-			TotalAffected int `json:"total_affected_items"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(respBody, &result)
-
-	if result.Error != 0 {
-		return diag.Errorf("Wazuh API returned error: %s", string(respBody))
-	}
-
-	_ = d.Set("message", result.Message)
-	_ = d.Set("total_affected", result.Data.TotalAffected)
+	_ = d.Set("message", env.Message)
+	_ = d.Set("total_affected", env.Data.TotalAffected)
 	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
 
-	// Use timestamp as unique ID
 	d.SetId(fmt.Sprintf("%s-%d", command, time.Now().Unix()))
-
 	return diags
 }
 
-// joinComma joins string slice into comma-separated string
 func joinComma(items []string) string {
-	out := ""
-	for i, v := range items {
-		if i > 0 {
-			out += ","
-		}
-		out += v
-	}
-	return out
+	return strings.Join(items, ",")
 }
 
-// Read (no actual data to fetch, only retain computed fields)
 func resourceActiveResponseRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	// No need to contact API — this resource represents an executed command
-	return diags
+	return nil
 }
 
-// Noop functions for update/delete
 func resourceActiveResponseNoop(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
+	return nil
 }
 
-// Import (simply reattach existing ID)
 func resourceActiveResponseImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
 	return []*schema.ResourceData{d}, nil
 }
 
-// Helper to convert []interface{} → []string
 func expandStringList(list []interface{}) []string {
 	out := make([]string, 0, len(list))
 	for _, v := range list {

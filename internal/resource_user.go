@@ -1,24 +1,22 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"strconv"
 	"strings"
 
+	wasabi "github.com/adversitydotdev/wasabi/v4"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 // resourceUser manages Wazuh API users via:
-//   - POST   /security/users         (Create)
-//   - GET    /security/users         (Read, list/filter by user_ids)
-//   - PUT    /security/users/{id}    (Update password)
-//   - DELETE /security/users         (Delete by user_ids)
+//   - POST   /security/users               (Create)
+//   - GET    /security/users               (Read, list/filter by user_ids)
+//   - PUT    /security/users/{id}          (Update password)
+//   - PUT    /security/users/{id}/run_as   (Enable/disable allow_run_as)
+//   - DELETE /security/users               (Delete by user_ids)
 func resourceUser() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceUserCreate,
@@ -27,13 +25,10 @@ func resourceUser() *schema.Resource {
 		DeleteContext: resourceUserDelete,
 
 		Importer: &schema.ResourceImporter{
-			// terraform import wazuh_user.example <user_id>
 			StateContext: resourceUserImport,
 		},
 
 		Schema: map[string]*schema.Schema{
-			// ---- Inputs ----
-
 			"username": {
 				Type:        schema.TypeString,
 				Required:    true,
@@ -46,8 +41,12 @@ func resourceUser() *schema.Resource {
 				Sensitive:   true,
 				Description: "Password for the Wazuh API user. On update, changing this will rotate the user's password.",
 			},
-
-			// ---- Computed fields ----
+			"allow_run_as": {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Default:     false,
+				Description: "Whether the user is allowed to log in using an authorization context (PUT /security/users/{user_id}/run_as).",
+			},
 			"user_id": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -57,9 +56,6 @@ func resourceUser() *schema.Resource {
 	}
 }
 
-// ----------------------
-// Create: POST /security/users
-// ----------------------
 func resourceUserCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 
@@ -76,46 +72,28 @@ func resourceUserCreate(ctx context.Context, d *schema.ResourceData, meta interf
 		return diag.Errorf("password must be provided when creating a Wazuh user")
 	}
 
-	payload := map[string]string{
-		"username": username,
-		"password": password,
-	}
-
-	bodyBytes, err := json.Marshal(payload)
+	reqBody := *wasabi.NewApiControllersSecurityControllerCreateUserRequest(username, password)
+	res, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerCreateUser(ctx).
+		ApiControllersSecurityControllerCreateUserRequest(reqBody).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
+		return diag.FromErr(apiError(fmt.Sprintf("create Wazuh user '%s'", username), httpResp, err))
 	}
 
-	urlStr := fmt.Sprintf("%s/security/users", client.Endpoint)
-
-	req, err := http.NewRequestWithContext(ctx, "POST", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
+	userID := ""
+	if res != nil && res.Data != nil && len(res.Data.GetAffectedItems()) > 0 {
+		if id := res.Data.GetAffectedItems()[0].GetId(); id > 0 {
+			userID = strconv.Itoa(int(id))
+		}
 	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
+	if userID == "" {
+		var lookupErr error
+		userID, lookupErr = findUserIDByUsername(ctx, client, username)
+		if lookupErr != nil {
+			return diag.FromErr(lookupErr)
+		}
 	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to create Wazuh user '%s': status %d, body: %s",
-			username, resp.StatusCode, string(respBody))
-	}
-
-	userID, err := findUserIDByUsername(ctx, client, username)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
 	if userID == "" {
 		return diag.Errorf("user '%s' created but user_id could not be determined", username)
 	}
@@ -123,12 +101,19 @@ func resourceUserCreate(ctx context.Context, d *schema.ResourceData, meta interf
 	d.SetId(userID)
 	_ = d.Set("user_id", userID)
 
+	if d.Get("allow_run_as").(bool) {
+		_, httpResp, err := client.API.SecurityAPI.
+			ApiControllersSecurityControllerEditRunAs(ctx, userID).
+			AllowRunAs(true).
+			Execute()
+		if err != nil {
+			return diag.FromErr(apiError(fmt.Sprintf("enable allow_run_as for Wazuh user '%s'", userID), httpResp, err))
+		}
+	}
+
 	return resourceUserRead(ctx, d, meta)
 }
 
-// ----------------------
-// Read: GET /security/users?user_ids=<id>
-// ----------------------
 func resourceUserRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
@@ -138,74 +123,35 @@ func resourceUserRead(ctx context.Context, d *schema.ResourceData, meta interfac
 		return diags
 	}
 
-	urlStr := fmt.Sprintf("%s/security/users", client.Endpoint)
-
-	q := url.Values{}
-	q.Set("user_ids", id)
-	q.Set("limit", "1")
-	if enc := q.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	res, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerGetUsers(ctx).
+		UserIds([]string{id}).
+		Limit(1).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
+		if isNotFoundResponse(httpResp, err) {
+			d.SetId("")
+			return diags
+		}
+		return diag.FromErr(apiError(fmt.Sprintf("read Wazuh user '%s'", id), httpResp, err))
 	}
 
-	if resp.StatusCode == http.StatusNotFound {
-		d.SetId("")
-		return diags
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to read Wazuh user '%s': status %d, body: %s",
-			id, resp.StatusCode, string(body))
-	}
-
-	var result struct {
-		Data struct {
-			AffectedItems []struct {
-				ID       json.Number `json:"id"`
-				Username string      `json:"username"`
-			} `json:"affected_items"`
-			TotalAffected int `json:"total_affected_items"`
-		} `json:"data"`
-		Error int `json:"error"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return diag.Errorf("failed to parse Wazuh user read response: %v", err)
-	}
-
-	if result.Error != 0 || result.Data.TotalAffected == 0 || len(result.Data.AffectedItems) == 0 {
+	if res == nil || res.Data == nil || len(res.Data.GetAffectedItems()) == 0 {
 		d.SetId("")
 		return diags
 	}
 
-	item := result.Data.AffectedItems[0]
-	userID := item.ID.String()
+	item := res.Data.GetAffectedItems()[0]
+	userID := strconv.Itoa(int(item.GetId()))
 
 	d.SetId(userID)
 	_ = d.Set("user_id", userID)
-	_ = d.Set("username", item.Username)
+	_ = d.Set("username", item.GetUsername())
+	_ = d.Set("allow_run_as", item.GetAllowRunAs())
 
 	return diags
 }
 
-// ----------------------
-// Update: PUT /security/users/{user_id} (password change)
-// ----------------------
 func resourceUserUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 
@@ -219,47 +165,32 @@ func resourceUserUpdate(ctx context.Context, d *schema.ResourceData, meta interf
 		if newPass == "" {
 			return diag.Errorf("password cannot be empty when updating Wazuh user")
 		}
+		reqBody := *wasabi.NewApiControllersSecurityControllerUpdateUserRequest()
+		reqBody.SetPassword(newPass)
 
-		payload := map[string]string{
-			"password": newPass,
-		}
-		bodyBytes, err := json.Marshal(payload)
+		_, httpResp, err := client.API.SecurityAPI.
+			ApiControllersSecurityControllerUpdateUser(ctx, id).
+			ApiControllersSecurityControllerUpdateUserRequest(reqBody).
+			Execute()
 		if err != nil {
-			return diag.FromErr(err)
+			return diag.FromErr(apiError(fmt.Sprintf("update Wazuh user '%s' password", id), httpResp, err))
 		}
+	}
 
-		urlStr := fmt.Sprintf("%s/security/users/%s", client.Endpoint, id)
-
-		req, err := http.NewRequestWithContext(ctx, "PUT", urlStr, bytes.NewBuffer(bodyBytes))
+	if d.HasChange("allow_run_as") {
+		allow := d.Get("allow_run_as").(bool)
+		_, httpResp, err := client.API.SecurityAPI.
+			ApiControllersSecurityControllerEditRunAs(ctx, id).
+			AllowRunAs(allow).
+			Execute()
 		if err != nil {
-			return diag.FromErr(err)
-		}
-		req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := client.HTTPClient.Do(req)
-		if err != nil {
-			return diag.FromErr(err)
-		}
-		defer resp.Body.Close()
-
-		respBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return diag.FromErr(err)
-		}
-
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return diag.Errorf("failed to update Wazuh user '%s' password: status %d, body: %s",
-				id, resp.StatusCode, string(respBody))
+			return diag.FromErr(apiError(fmt.Sprintf("update Wazuh user '%s' allow_run_as", id), httpResp, err))
 		}
 	}
 
 	return resourceUserRead(ctx, d, meta)
 }
 
-// ----------------------
-// Delete: DELETE /security/users?user_ids=<id>
-// ----------------------
 func resourceUserDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
@@ -269,116 +200,49 @@ func resourceUserDelete(ctx context.Context, d *schema.ResourceData, meta interf
 		return diags
 	}
 
-	urlStr := fmt.Sprintf("%s/security/users", client.Endpoint)
-
-	q := url.Values{}
-	q.Set("user_ids", id)
-	if enc := q.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "DELETE", urlStr, nil)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to delete Wazuh user '%s': status %d, body: %s",
-			id, resp.StatusCode, string(respBody))
+	_, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerDeleteUsers(ctx).
+		UserIds([]string{id}).
+		Execute()
+	if err != nil && !isNotFoundResponse(httpResp, err) {
+		if _, envErr := readActionEnvelope(fmt.Sprintf("delete Wazuh user '%s'", id), httpResp, err); envErr != nil {
+			return diag.FromErr(envErr)
+		}
 	}
 
 	d.SetId("")
 	return diags
 }
 
-// ----------------------
-// Import: terraform import wazuh_user.example <user_id>
-// ----------------------
 func resourceUserImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
-	// ID from import is the Wazuh numeric user_id
 	_ = d.Set("user_id", d.Id())
 	return []*schema.ResourceData{d}, nil
 }
 
-// ----------------------
-// Helper: find user_id by username via GET /security/users
-// ----------------------
 func findUserIDByUsername(ctx context.Context, client *APIClient, username string) (string, error) {
-	urlStr := fmt.Sprintf("%s/security/users", client.Endpoint)
-
-	q := url.Values{}
-	q.Set("search", username)
-	q.Set("limit", "100")
-	if enc := q.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	res, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerGetUsers(ctx).
+		Search(username).
+		Limit(100).
+		Execute()
 	if err != nil {
-		return "", err
+		return "", apiError(fmt.Sprintf("lookup Wazuh user '%s'", username), httpResp, err)
 	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("failed to lookup Wazuh user '%s': status %d, body: %s",
-			username, resp.StatusCode, string(body))
-	}
-
-	var result struct {
-		Data struct {
-			AffectedItems []struct {
-				ID       json.Number `json:"id"`
-				Username string      `json:"username"`
-			} `json:"affected_items"`
-			TotalAffected int `json:"total_affected_items"`
-		} `json:"data"`
-		Error int `json:"error"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return "", fmt.Errorf("failed to parse user lookup response: %w", err)
-	}
-
-	if result.Error != 0 || result.Data.TotalAffected == 0 {
+	if res == nil || res.Data == nil || len(res.Data.GetAffectedItems()) == 0 {
 		return "", fmt.Errorf("no users found matching username '%s'", username)
 	}
 
 	var matchIDs []string
-	for _, item := range result.Data.AffectedItems {
-		if item.Username == username {
-			matchIDs = append(matchIDs, item.ID.String())
+	for _, item := range res.Data.GetAffectedItems() {
+		if item.GetUsername() == username {
+			matchIDs = append(matchIDs, strconv.Itoa(int(item.GetId())))
 		}
 	}
-
 	if len(matchIDs) == 0 {
 		return "", fmt.Errorf("no exact user match for username '%s'", username)
 	}
 	if len(matchIDs) > 1 {
 		return "", fmt.Errorf("multiple users found with username '%s'; cannot determine unique user_id", username)
 	}
-
 	return matchIDs[0], nil
 }

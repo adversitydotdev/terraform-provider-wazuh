@@ -1,20 +1,16 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"time"
 
+	wasabi "github.com/adversitydotdev/wasabi/v4"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// resourceEvent defines the Terraform resource schema and CRUD operations
-// for ingesting security events into Wazuh (POST /events).
+// resourceEvent ingests security events into Wazuh via POST /events.
 func resourceEvent() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceEventCreate,
@@ -57,84 +53,42 @@ func resourceEvent() *schema.Resource {
 	}
 }
 
-// Create (ingest) events via POST /events
 func resourceEventCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
 	events := expandStringList(d.Get("events").([]interface{}))
+	reqBody := *wasabi.NewApiControllersEventControllerForwardEventRequest(events)
 
-	payload := map[string]interface{}{
-		"events": events,
+	_, httpResp, err := client.API.EventsAPI.
+		ApiControllersEventControllerForwardEvent(ctx).
+		ApiControllersEventControllerForwardEventRequest(reqBody).
+		Execute()
+	env, envErr := readActionEnvelope("ingest events", httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
+	}
+	if env.Error != 0 {
+		return diag.Errorf("Wazuh API returned error %d while ingesting events: %s", env.Error, env.Message)
 	}
 
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	url := fmt.Sprintf("%s/events", client.Endpoint)
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(body))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to ingest events: status %d, body: %s", resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Data struct {
-			TotalAffected int `json:"total_affected_items"`
-			TotalFailed   int `json:"total_failed_items"`
-		} `json:"data"`
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-	_ = json.Unmarshal(respBody, &result)
-
-	if result.Error != 0 {
-		return diag.Errorf("Wazuh API returned error while ingesting events: %s", string(respBody))
-	}
-
-	_ = d.Set("message", result.Message)
-	_ = d.Set("total_affected", result.Data.TotalAffected)
-	_ = d.Set("total_failed", result.Data.TotalFailed)
+	_ = d.Set("message", env.Message)
+	_ = d.Set("total_affected", env.Data.TotalAffected)
+	_ = d.Set("total_failed", env.Data.TotalFailed)
 	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
 
-	// Use timestamp as unique ID so each ingestion is a unique resource instance
 	d.SetId(fmt.Sprintf("events-%d", time.Now().Unix()))
-
 	return diags
 }
 
-// Read is a noop: there is nothing to fetch back from the API for a past ingestion.
 func resourceEventRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
+	return nil
 }
 
-// Noop for update/delete: ingested events cannot be undone.
 func resourceEventNoop(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
+	return nil
 }
 
-// Import simply attaches an existing ID to state; no API call.
 func resourceEventImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
 	return []*schema.ResourceData{d}, nil
 }

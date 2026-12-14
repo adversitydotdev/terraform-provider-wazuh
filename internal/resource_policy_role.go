@@ -2,11 +2,8 @@ package internal
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,17 +11,20 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// resourcePolicyRole manages the relation between a Wazuh role and one or more policies
-// via:
-//   - POST   /security/roles/{role_id}/policies   (Create – link policies to role)
-//   - DELETE /security/roles/{role_id}/policies   (Delete – unlink policies from role)
+// resourcePolicyRole manages the relation between a Wazuh role and one or more policies:
+//   - POST   /security/roles/{role_id}/policies (Create)
+//   - GET    /security/roles?role_ids={role_id} (Read / drift check)
+//   - DELETE /security/roles/{role_id}/policies (Delete)
 func resourcePolicyRole() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourcePolicyRoleCreate,
 		ReadContext:   resourcePolicyRoleRead,
 		DeleteContext: resourcePolicyRoleDelete,
 
-		// one-shot mapping resource – all arguments ForceNew
+		Importer: &schema.ResourceImporter{
+			StateContext: resourcePolicyRoleImport,
+		},
+
 		Schema: map[string]*schema.Schema{
 			"role_id": {
 				Type:        schema.TypeString,
@@ -45,8 +45,6 @@ func resourcePolicyRole() *schema.Resource {
 				ForceNew:    true,
 				Description: "Optional security position for policies within the role.",
 			},
-
-			// Computed fields from API response
 			"message": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -76,7 +74,6 @@ func resourcePolicyRole() *schema.Resource {
 	}
 }
 
-// Create: POST /security/roles/{role_id}/policies?policy_ids=1,2,3[&position=N]
 func resourcePolicyRoleCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
@@ -86,161 +83,145 @@ func resourcePolicyRoleCreate(ctx context.Context, d *schema.ResourceData, meta 
 		return diag.Errorf("role_id must not be empty")
 	}
 
-	rawPolicies := d.Get("policy_ids").([]interface{})
-	if len(rawPolicies) == 0 {
+	policyIDs := expandIntListAsStrings(d.Get("policy_ids").([]interface{}))
+	if len(policyIDs) == 0 {
 		return diag.Errorf("policy_ids must contain at least one policy ID")
 	}
 
-	policyIDs := make([]string, 0, len(rawPolicies))
-	for _, p := range rawPolicies {
-		switch v := p.(type) {
-		case int:
-			policyIDs = append(policyIDs, fmt.Sprintf("%d", v))
-		case int64:
-			policyIDs = append(policyIDs, fmt.Sprintf("%d", v))
-		case string:
-			if strings.TrimSpace(v) != "" {
-				policyIDs = append(policyIDs, strings.TrimSpace(v))
-			}
-		default:
-			return diag.Errorf("unsupported type in policy_ids: %T", p)
-		}
-	}
-
-	if len(policyIDs) == 0 {
-		return diag.Errorf("policy_ids must contain at least one valid policy ID")
-	}
-
-	urlStr := fmt.Sprintf("%s/security/roles/%s/policies", client.Endpoint, roleID)
-
-	query := url.Values{}
-	query.Set("policy_ids", strings.Join(policyIDs, ","))
-
+	req := client.API.SecurityAPI.
+		ApiControllersSecurityControllerSetRolePolicy(ctx, roleID).
+		PolicyIds(policyIDs)
 	if v, ok := d.GetOk("position"); ok {
-		query.Set("position", fmt.Sprintf("%d", v.(int)))
+		req = req.Position(int32(v.(int)))
 	}
 
-	if enc := query.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
+	_, httpResp, err := req.Execute()
+	env, envErr := readActionEnvelope(fmt.Sprintf("link policies %v to role '%s'", policyIDs, roleID), httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", urlStr, nil)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to link policies %v to role %s: status %d, body: %s",
-			policyIDs, roleID, resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Data struct {
-			TotalAffected int `json:"total_affected_items"`
-			TotalFailed   int `json:"total_failed_items"`
-		} `json:"data"`
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-
-	_ = json.Unmarshal(respBody, &result)
-
-	_ = d.Set("message", result.Message)
-	_ = d.Set("total_affected", result.Data.TotalAffected)
-	_ = d.Set("total_failed", result.Data.TotalFailed)
-	_ = d.Set("error_code", result.Error)
+	_ = d.Set("message", env.Message)
+	_ = d.Set("total_affected", env.Data.TotalAffected)
+	_ = d.Set("total_failed", env.Data.TotalFailed)
+	_ = d.Set("error_code", env.Error)
 	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
 
-	// Synthetic ID: role-<roleID>-policies-<comma-separated>
-	d.SetId(fmt.Sprintf("role-%s-policies-%s", roleID, strings.Join(policyIDs, ",")))
-
+	d.SetId(fmt.Sprintf("%s:%s", roleID, strings.Join(policyIDs, ",")))
 	return diags
 }
 
-// Read: no-op – we do not re-query Wazuh for this mapping
+// Read checks GET /security/roles?role_ids=<role_id> to detect drift when a
+// role is deleted or linked policies are removed out of band.
 func resourcePolicyRoleRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
-}
-
-// Delete: DELETE /security/roles/{role_id}/policies?policy_ids=1,2,3
-func resourcePolicyRoleDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
 	roleID := strings.TrimSpace(d.Get("role_id").(string))
 	if roleID == "" {
-		// nothing to do, just drop from state
 		d.SetId("")
 		return diags
 	}
 
-	rawPolicies := d.Get("policy_ids").([]interface{})
-	policyIDs := make([]string, 0, len(rawPolicies))
-	for _, p := range rawPolicies {
-		switch v := p.(type) {
-		case int:
-			policyIDs = append(policyIDs, fmt.Sprintf("%d", v))
-		case int64:
-			policyIDs = append(policyIDs, fmt.Sprintf("%d", v))
-		case string:
-			if strings.TrimSpace(v) != "" {
-				policyIDs = append(policyIDs, strings.TrimSpace(v))
-			}
+	res, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerGetRoles(ctx).
+		RoleIds([]string{roleID}).
+		Limit(1).
+		Execute()
+	if err != nil {
+		if isNotFoundResponse(httpResp, err) {
+			d.SetId("")
+			return diags
+		}
+		return diag.FromErr(apiError(fmt.Sprintf("read role '%s' policies", roleID), httpResp, err))
+	}
+
+	if res == nil || res.Data == nil || len(res.Data.GetAffectedItems()) == 0 {
+		d.SetId("")
+		return diags
+	}
+
+	actual := extractAdditionalIntSlice(res.Data.GetAffectedItems()[0].AdditionalProperties, "policies")
+	actualSet := make(map[int]bool, len(actual))
+	for _, p := range actual {
+		actualSet[p] = true
+	}
+
+	rawManaged := d.Get("policy_ids").([]interface{})
+	remaining := make([]int, 0, len(rawManaged))
+	for _, r := range rawManaged {
+		if id, ok := r.(int); ok && actualSet[id] {
+			remaining = append(remaining, id)
 		}
 	}
 
-	urlStr := fmt.Sprintf("%s/security/roles/%s/policies", client.Endpoint, roleID)
+	if len(remaining) == 0 {
+		d.SetId("")
+		return diags
+	}
+	if len(remaining) < len(rawManaged) {
+		_ = d.Set("policy_ids", remaining)
+	}
+	return diags
+}
 
-	query := url.Values{}
-	if len(policyIDs) > 0 {
-		query.Set("policy_ids", strings.Join(policyIDs, ","))
-	} else {
-		// for safety, if list is empty we *don't* call with `all`
-		// and just forget the state
+func resourcePolicyRoleDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	client := meta.(*APIClient)
+	var diags diag.Diagnostics
+
+	roleID := strings.TrimSpace(d.Get("role_id").(string))
+	policyIDs := expandIntListAsStrings(d.Get("policy_ids").([]interface{}))
+	if roleID == "" || len(policyIDs) == 0 {
 		d.SetId("")
 		return diags
 	}
 
-	if enc := query.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
+	_, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerRemoveRolePolicy(ctx, roleID).
+		PolicyIds(policyIDs).
+		Execute()
+	if err == nil || !isNotFoundResponse(httpResp, err) {
+		env, envErr := readActionEnvelope(fmt.Sprintf("unlink policies %v from role '%s'", policyIDs, roleID), httpResp, err)
+		if envErr != nil {
+			return diag.FromErr(envErr)
+		}
+		_ = d.Set("message", env.Message)
+		_ = d.Set("total_affected", env.Data.TotalAffected)
+		_ = d.Set("total_failed", env.Data.TotalFailed)
+		_ = d.Set("error_code", env.Error)
 	}
-
-	req, err := http.NewRequestWithContext(ctx, "DELETE", urlStr, nil)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to unlink policies %v from role %s: status %d, body: %s",
-			policyIDs, roleID, resp.StatusCode, string(body))
-	}
+	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
 
 	d.SetId("")
 	return diags
+}
+
+func resourcePolicyRoleImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
+	parts := strings.SplitN(d.Id(), ":", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		return nil, fmt.Errorf("expected import ID in format 'role_id:policy_id1,policy_id2', got %q", d.Id())
+	}
+	roleID := strings.TrimSpace(parts[0])
+	rawIDs := strings.Split(parts[1], ",")
+	policyIDs := make([]int, 0, len(rawIDs))
+	strIDs := make([]string, 0, len(rawIDs))
+	for _, s := range rawIDs {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid policy ID %q in import ID: %w", s, err)
+		}
+		policyIDs = append(policyIDs, n)
+		strIDs = append(strIDs, s)
+	}
+	if len(policyIDs) == 0 {
+		return nil, fmt.Errorf("no valid policy IDs parsed from %q", d.Id())
+	}
+	_ = d.Set("role_id", roleID)
+	_ = d.Set("policy_ids", policyIDs)
+	d.SetId(fmt.Sprintf("%s:%s", roleID, strings.Join(strIDs, ",")))
+	return []*schema.ResourceData{d}, nil
 }

@@ -1,46 +1,37 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"strings"
 
+	wasabi "github.com/adversitydotdev/wasabi/v4"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 // resourceAgent manages Wazuh agents via:
-//   - POST /agents/insert   (Create)
-//   - GET  /agents          (Read)
-//   - DELETE /agents        (Delete)
+//   - POST   /agents/insert      (Create)
+//   - GET    /agents             (Read)
+//   - GET    /agents/{id}/key    (Read key when empty, e.g. on import)
+//   - DELETE /agents             (Delete)
 func resourceAgent() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceAgentCreate,
 		ReadContext:   resourceAgentRead,
 		DeleteContext: resourceAgentDelete,
 
-		// Allow importing existing agents by ID:
 		Importer: &schema.ResourceImporter{
 			StateContext: resourceAgentImport,
 		},
 
 		Schema: map[string]*schema.Schema{
-			// ---- Inputs / Identity ----
-
-			// Wazuh agent name (required by API)
 			"name": {
 				Type:        schema.TypeString,
 				Required:    true,
 				ForceNew:    true,
 				Description: "Agent name in Wazuh.",
 			},
-
-			// Agent ID (optional on create, computed from API if not provided)
 			"agent_id": {
 				Type:        schema.TypeString,
 				Optional:    true,
@@ -48,26 +39,20 @@ func resourceAgent() *schema.Resource {
 				ForceNew:    true,
 				Description: "Wazuh agent ID. If not set, the manager may assign one and it will be populated from the API response.",
 			},
-
-			// Agent IP used when registering / communicating with the manager
 			"ip": {
 				Type:        schema.TypeString,
 				Optional:    true,
 				ForceNew:    true,
 				Description: "IP or IP/NET or ANY. If omitted, Wazuh will try to detect it automatically.",
 			},
-
-			// Shared key; optional. If not provided, you typically register agents via other mechanisms.
 			"key": {
 				Type:        schema.TypeString,
 				Optional:    true,
 				Computed:    true,
 				Sensitive:   true,
 				ForceNew:    true,
-				Description: "Shared key used for communication with the manager. If omitted, Wazuh may generate / manage it separately.",
+				Description: "Shared key used for communication with the manager. If omitted, Wazuh generates one and it is populated from the API.",
 			},
-
-			// Whether to purge the agent from keystore on destroy
 			"purge_on_destroy": {
 				Type:        schema.TypeBool,
 				Optional:    true,
@@ -75,9 +60,6 @@ func resourceAgent() *schema.Resource {
 				ForceNew:    true,
 				Description: "If true, permanently delete the agent from the key store on destroy (DELETE /agents with purge=true).",
 			},
-
-			// ---- Computed fields from GET /agents ----
-
 			"status": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -103,7 +85,6 @@ func resourceAgent() *schema.Resource {
 				Computed:    true,
 				Description: "Cluster node name the agent is connected to (if any).",
 			},
-			// Force insertion behaviour (optional)
 			"force_enabled": {
 				Type:        schema.TypeBool,
 				Optional:    true,
@@ -136,7 +117,6 @@ func resourceAgent() *schema.Resource {
 	}
 }
 
-// Create: POST /agents/insert
 func resourceAgentCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 
@@ -145,80 +125,43 @@ func resourceAgentCreate(ctx context.Context, d *schema.ResourceData, meta inter
 		return diag.Errorf("name must not be empty")
 	}
 
+	body := wasabi.NewAgentInsertBody(name)
 	agentID := strings.TrimSpace(d.Get("agent_id").(string))
-	ip := strings.TrimSpace(d.Get("ip").(string))
-	key := strings.TrimSpace(d.Get("key").(string))
-
-	payload := make(map[string]interface{})
-	payload["name"] = name
 	if agentID != "" {
-		payload["id"] = agentID
+		body.SetId(agentID)
 	}
-	if ip != "" {
-		payload["ip"] = ip
+	if ip := strings.TrimSpace(d.Get("ip").(string)); ip != "" {
+		body.SetIp(ip)
 	}
-	if key != "" {
-		payload["key"] = key
+	if key := strings.TrimSpace(d.Get("key").(string)); key != "" {
+		body.SetKey(key)
 	}
-
-	// --- Force options ---
-	forceEnabled := d.Get("force_enabled").(bool)
-	if forceEnabled {
-		force := map[string]interface{}{
-			"enabled": true,
-			"disconnected_time": map[string]interface{}{
-				"enabled": d.Get("force_disconnected_time_enabled").(bool),
-				"value":   d.Get("force_disconnected_time_value").(string),
-			},
-			"after_registration_time": d.Get("force_after_registration_time").(string),
-		}
-		payload["force"] = force
+	if d.Get("force_enabled").(bool) {
+		force := wasabi.NewAgentInsertForce()
+		force.SetEnabled(true)
+		disc := wasabi.NewAgentInsertForceDisconnectedTime()
+		disc.SetEnabled(d.Get("force_disconnected_time_enabled").(bool))
+		disc.SetValue(d.Get("force_disconnected_time_value").(string))
+		force.SetDisconnectedTime(*disc)
+		force.SetAfterRegistrationTime(d.Get("force_after_registration_time").(string))
+		body.SetForce(*force)
 	}
 
-	bodyBytes, err := json.Marshal(payload)
+	res, httpResp, err := client.API.AgentsAPI.
+		ApiControllersAgentControllerInsertAgent(ctx).
+		AgentInsertBody(*body).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
+		return diag.FromErr(apiError(fmt.Sprintf("create agent '%s'", name), httpResp, err))
 	}
-
-	urlStr := fmt.Sprintf("%s/agents/insert", client.Endpoint)
-
-	req, err := http.NewRequestWithContext(ctx, "POST", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to create agent '%s': status %d, body: %s", name, resp.StatusCode, string(respBody))
-	}
-
-	// Parse response: { "data": { "id": "010", "key": "..." }, "error": 0 }
-	var result struct {
-		Data struct {
-			ID  string `json:"id"`
-			Key string `json:"key"`
-		} `json:"data"`
-		Error int `json:"error"`
-	}
-
-	_ = json.Unmarshal(respBody, &result)
 
 	finalID := agentID
-	if finalID == "" {
-		finalID = result.Data.ID
+	returnedKey := ""
+	if res != nil && res.Data != nil {
+		if finalID == "" {
+			finalID = res.Data.GetId()
+		}
+		returnedKey = res.Data.GetKey()
 	}
 	if finalID == "" {
 		return diag.Errorf("agent created but no ID returned by Wazuh")
@@ -226,16 +169,13 @@ func resourceAgentCreate(ctx context.Context, d *schema.ResourceData, meta inter
 
 	d.SetId(finalID)
 	_ = d.Set("agent_id", finalID)
-
-	if result.Data.Key != "" {
-		_ = d.Set("key", result.Data.Key)
+	if returnedKey != "" {
+		_ = d.Set("key", returnedKey)
 	}
 
-	// Read back details to populate computed attributes
 	return resourceAgentRead(ctx, d, meta)
 }
 
-// Read: GET /agents?agents_list=<id>
 func resourceAgentRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
@@ -245,82 +185,51 @@ func resourceAgentRead(ctx context.Context, d *schema.ResourceData, meta interfa
 		return diags
 	}
 
-	urlStr := fmt.Sprintf("%s/agents", client.Endpoint)
-
-	q := url.Values{}
-	q.Set("agents_list", id)
-	if enc := q.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	res, httpResp, err := client.API.AgentsAPI.
+		ApiControllersAgentControllerGetAgents(ctx).
+		AgentsList([]string{id}).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
+		if isNotFoundResponse(httpResp, err) {
+			d.SetId("")
+			return diags
+		}
+		return diag.FromErr(apiError(fmt.Sprintf("read agent '%s'", id), httpResp, err))
 	}
 
-	// 404 or empty list => agent no longer exists
-	if resp.StatusCode == http.StatusNotFound {
-		d.SetId("")
-		return diags
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to read agent '%s': status %d, body: %s", id, resp.StatusCode, string(body))
-	}
-
-	var result struct {
-		Data struct {
-			AffectedItems []struct {
-				ID         string `json:"id"`
-				Name       string `json:"name"`
-				IP         string `json:"ip"`
-				RegisterIP string `json:"registerIP"`
-				Status     string `json:"status"`
-				Manager    string `json:"manager"`
-				Version    string `json:"version"`
-				NodeName   string `json:"node_name"`
-			} `json:"affected_items"`
-			TotalAffected int `json:"total_affected_items"`
-		} `json:"data"`
-		Error int `json:"error"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return diag.Errorf("failed to parse agent read response: %v", err)
-	}
-
-	if result.Error != 0 || result.Data.TotalAffected == 0 || len(result.Data.AffectedItems) == 0 {
-		// Agent not found
+	if res == nil || res.Data == nil || len(res.Data.GetAffectedItems()) == 0 {
 		d.SetId("")
 		return diags
 	}
 
-	item := result.Data.AffectedItems[0]
+	item := res.Data.GetAffectedItems()[0]
+	status := ""
+	if item.Status != nil {
+		status = string(*item.Status)
+	}
 
-	_ = d.Set("agent_id", item.ID)
-	_ = d.Set("name", item.Name)
-	_ = d.Set("ip", item.IP)
-	_ = d.Set("register_ip", item.RegisterIP)
-	_ = d.Set("status", item.Status)
-	_ = d.Set("manager", item.Manager)
-	_ = d.Set("version", item.Version)
-	_ = d.Set("node_name", item.NodeName)
+	_ = d.Set("agent_id", item.GetId())
+	_ = d.Set("name", item.GetName())
+	_ = d.Set("ip", item.GetIp())
+	_ = d.Set("register_ip", item.GetRegisterIP())
+	_ = d.Set("status", status)
+	_ = d.Set("manager", item.GetManager())
+	_ = d.Set("version", item.GetVersion())
+	_ = d.Set("node_name", item.GetNodeName())
+
+	// Populate agent key on read/import if not already in state.
+	if strings.TrimSpace(d.Get("key").(string)) == "" {
+		keyRes, _, keyErr := client.API.AgentsAPI.ApiControllersAgentControllerGetAgentKey(ctx, id).Execute()
+		if keyErr == nil && keyRes != nil && keyRes.Data != nil && len(keyRes.Data.GetAffectedItems()) > 0 {
+			if k := keyRes.Data.GetAffectedItems()[0].GetKey(); k != "" {
+				_ = d.Set("key", k)
+			}
+		}
+	}
 
 	return diags
 }
 
-// Delete: DELETE /agents?agents_list=<id>&status=all&older_than=0s&purge=<purge>
 func resourceAgentDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
@@ -330,52 +239,25 @@ func resourceAgentDelete(ctx context.Context, d *schema.ResourceData, meta inter
 		return diags
 	}
 
-	urlStr := fmt.Sprintf("%s/agents", client.Endpoint)
-
 	purge := d.Get("purge_on_destroy").(bool)
-
-	q := url.Values{}
-	q.Set("agents_list", id)
-	q.Set("status", "all")    // allow deletion regardless of status
-	q.Set("older_than", "0s") // consider all agents
-	if purge {
-		q.Set("purge", "true")
-	} else {
-		q.Set("purge", "false")
-	}
-
-	if enc := q.Encode(); enc != "" {
-		urlStr = urlStr + "?" + enc
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "DELETE", urlStr, nil)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to delete agent '%s': status %d, body: %s", id, resp.StatusCode, string(body))
+	_, httpResp, err := client.API.AgentsAPI.
+		ApiControllersAgentControllerDeleteAgents(ctx).
+		AgentsList([]string{id}).
+		Status([]string{"all"}).
+		OlderThan("0s").
+		Purge(purge).
+		Execute()
+	if err != nil && !isNotFoundResponse(httpResp, err) {
+		if _, envErr := readActionEnvelope(fmt.Sprintf("delete agent '%s'", id), httpResp, err); envErr != nil {
+			return diag.FromErr(envErr)
+		}
 	}
 
 	d.SetId("")
 	return diags
 }
 
-// Import: terraform import wazuh_agent.example 001
 func resourceAgentImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
-	// ID passed on import is the Wazuh agent ID
 	_ = d.Set("agent_id", d.Id())
 	return []*schema.ResourceData{d}, nil
 }

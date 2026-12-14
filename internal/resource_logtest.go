@@ -1,21 +1,18 @@
 package internal
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"time"
 
+	wasabi "github.com/adversitydotdev/wasabi/v4"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// resourceLogtest defines the Terraform resource schema and CRUD operations
-// for running Wazuh logtest via PUT /logtest and ending the session via
+// resourceLogtest runs Wazuh logtest via PUT /logtest and ends the session via
 // DELETE /logtest/sessions/{token}.
 func resourceLogtest() *schema.Resource {
 	return &schema.Resource{
@@ -44,7 +41,6 @@ func resourceLogtest() *schema.Resource {
 				Required:    true,
 				Description: "Event/log line to evaluate.",
 			},
-			// Optional token: if provided, Wazuh may reuse an existing logtest session.
 			"token": {
 				Type:        schema.TypeString,
 				Optional:    true,
@@ -81,55 +77,27 @@ func resourceLogtest() *schema.Resource {
 	}
 }
 
-// Create runs logtest via PUT /logtest
 func resourceLogtestCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
-	logFormat := d.Get("log_format").(string)
-	location := d.Get("location").(string)
-	event := d.Get("event").(string)
-
-	payload := map[string]interface{}{
-		"log_format": logFormat,
-		"location":   location,
-		"event":      event,
-	}
-
-	// Optional token reuse
+	reqBody := wasabi.NewLogtestRequest(
+		d.Get("log_format").(string),
+		d.Get("location").(string),
+		d.Get("event").(string),
+	)
 	if v, ok := d.GetOk("token"); ok {
 		if tokenStr := v.(string); tokenStr != "" {
-			payload["token"] = tokenStr
+			reqBody.SetToken(tokenStr)
 		}
 	}
 
-	body, err := json.Marshal(payload)
+	_, httpResp, err := client.API.LogtestAPI.
+		ApiControllersLogtestControllerRunLogtestTool(ctx).
+		LogtestRequest(*reqBody).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	urlStr := fmt.Sprintf("%s/logtest", client.Endpoint)
-	req, err := http.NewRequest("PUT", urlStr, bytes.NewBuffer(body))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to run logtest: status %d, body: %s", resp.StatusCode, string(respBody))
+		return diag.FromErr(apiError("run logtest", httpResp, err))
 	}
 
 	var result struct {
@@ -142,16 +110,19 @@ func resourceLogtestCreate(ctx context.Context, d *schema.ResourceData, meta int
 			Codemsg  int                    `json:"codemsg"`
 		} `json:"data"`
 	}
-
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		return diag.Errorf("failed to parse logtest response: %v (body: %s)", err, string(respBody))
+	if httpResp != nil && httpResp.Body != nil {
+		body, readErr := io.ReadAll(httpResp.Body)
+		if readErr != nil {
+			return diag.FromErr(readErr)
+		}
+		if err := json.Unmarshal(body, &result); err != nil {
+			return diag.Errorf("failed to parse logtest response: %v (body: %s)", err, string(body))
+		}
+		if result.Error != 0 {
+			return diag.Errorf("Wazuh logtest returned error: %s", string(body))
+		}
 	}
 
-	if result.Error != 0 {
-		return diag.Errorf("Wazuh logtest returned error: %s", string(respBody))
-	}
-
-	// Serialize output object as JSON string for storage
 	var outputJSON string
 	if result.Data.Output != nil {
 		if b, err := json.Marshal(result.Data.Output); err == nil {
@@ -166,7 +137,6 @@ func resourceLogtestCreate(ctx context.Context, d *schema.ResourceData, meta int
 	_ = d.Set("output", outputJSON)
 	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
 
-	// Use token as ID if present; otherwise fallback to timestamp-based ID
 	if result.Data.Token != "" {
 		d.SetId(result.Data.Token)
 	} else {
@@ -176,60 +146,36 @@ func resourceLogtestCreate(ctx context.Context, d *schema.ResourceData, meta int
 	return diags
 }
 
-// Read: no-op. We keep the original logtest result in state.
 func resourceLogtestRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
+	return nil
 }
 
-// No-op for update (re-running logtest would be a new action).
 func resourceLogtestNoop(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
+	return nil
 }
 
-// Delete: end the logtest session via DELETE /logtest/sessions/{token}
 func resourceLogtestDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
 	token := d.Id()
 	if token == "" {
-		// nothing to delete on server
 		d.SetId("")
 		return diags
 	}
 
-	escapedToken := url.PathEscape(token)
-	urlStr := fmt.Sprintf("%s/logtest/sessions/%s", client.Endpoint, escapedToken)
-
-	req, err := http.NewRequest("DELETE", urlStr, nil)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-
-	// 2xx = OK; 404 = already gone -> treat as success
-	if resp.StatusCode != http.StatusNotFound && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-		return diag.Errorf("failed to delete logtest session '%s': status %d, body: %s", token, resp.StatusCode, string(respBody))
+	_, httpResp, err := client.API.LogtestAPI.
+		ApiControllersLogtestControllerEndLogtestSession(ctx, token).
+		Execute()
+	if err != nil && !isNotFoundResponse(httpResp, err) {
+		return diag.FromErr(apiError(fmt.Sprintf("delete logtest session '%s'", token), httpResp, err))
 	}
 
 	d.SetId("")
 	return diags
 }
 
-// Import: just attach an existing token as ID; no API call.
 func resourceLogtestImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
-	// The ID is assumed to be the token
 	if err := d.Set("token", d.Id()); err != nil {
 		return nil, fmt.Errorf("failed to set token during import: %s", err)
 	}

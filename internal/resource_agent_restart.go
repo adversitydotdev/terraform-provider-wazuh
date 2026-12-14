@@ -1,13 +1,9 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -15,13 +11,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// resourceAgentRestart models an action that restarts all agents or a list of agents
-// via PUT /agents/restart or PUT /agents/{agent_id}/restart (if exactly one agent).
+// resourceAgentRestart restarts all agents or a list of agents via
+// PUT /agents/restart or PUT /agents/{agent_id}/restart.
 func resourceAgentRestart() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceAgentRestartCreate,
 		ReadContext:   resourceAgentRestartRead,
-		// No Update, it's a one-shot action
 		DeleteContext: resourceAgentRestartDelete,
 
 		Schema: map[string]*schema.Schema{
@@ -61,110 +56,52 @@ func resourceAgentRestart() *schema.Resource {
 	}
 }
 
-// Create: send restart request via PUT /agents/restart
-// or PUT /agents/{agent_id}/restart if only one agent is provided.
 func resourceAgentRestartCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
-	baseURL := client.Endpoint
-
-	var (
-		urlStr    string
-		ids       []string
-		hasAgents bool
-	)
-
-	// agents_list (optional)
+	var agents []string
 	if v, ok := d.GetOk("agents_list"); ok {
-		raw := v.([]interface{})
-		if len(raw) > 0 {
-			tmp := make([]string, 0, len(raw))
-			for _, r := range raw {
-				if s, ok := r.(string); ok && strings.TrimSpace(s) != "" {
-					tmp = append(tmp, strings.TrimSpace(s))
-				}
-			}
-			if len(tmp) > 0 {
-				ids = tmp
-				hasAgents = true
+		for _, r := range v.([]interface{}) {
+			if s, ok := r.(string); ok && strings.TrimSpace(s) != "" {
+				agents = append(agents, strings.TrimSpace(s))
 			}
 		}
 	}
 
-	if !hasAgents {
-		urlStr = fmt.Sprintf("%s/agents/restart", baseURL)
-	} else if len(ids) == 1 {
-		urlStr = fmt.Sprintf("%s/agents/%s/restart", baseURL, ids[0])
+	var httpResp *http.Response
+	var err error
+	if len(agents) == 1 {
+		_, httpResp, err = client.API.AgentsAPI.ApiControllersAgentControllerRestartAgent(ctx, agents[0]).Execute()
 	} else {
-		urlStr = fmt.Sprintf("%s/agents/restart", baseURL)
-		query := url.Values{}
-		query.Set("agents_list", strings.Join(ids, ","))
-		if q := query.Encode(); q != "" {
-			urlStr = urlStr + "?" + q
+		req := client.API.AgentsAPI.ApiControllersAgentControllerRestartAgents(ctx)
+		if len(agents) > 1 {
+			req = req.AgentsList(agents)
 		}
+		_, httpResp, err = req.Execute()
 	}
 
-	bodyBytes, err := json.Marshal(map[string]interface{}{})
-	if err != nil {
-		return diag.FromErr(err)
+	env, envErr := readActionEnvelope("restart agents", httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "PUT", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
-	}
+	_ = d.Set("message", env.Message)
+	_ = d.Set("total_affected", env.Data.TotalAffected)
+	_ = d.Set("total_failed", env.Data.TotalFailed)
+	_ = d.Set("error_code", env.Error)
 
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to restart agents: status %d, body: %s", resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Data struct {
-			TotalAffected int `json:"total_affected_items"`
-			TotalFailed   int `json:"total_failed_items"`
-		} `json:"data"`
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-
-	_ = json.Unmarshal(respBody, &result)
-
-	_ = d.Set("message", result.Message)
-	_ = d.Set("total_affected", result.Data.TotalAffected)
-	_ = d.Set("total_failed", result.Data.TotalFailed)
-	_ = d.Set("error_code", result.Error)
-	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
-
-	// Use timestamp as ID to make each restart action unique
-	d.SetId(time.Now().UTC().Format("20060102T150405Z"))
-
+	now := time.Now().UTC()
+	_ = d.Set("timestamp", now.Format(time.RFC3339))
+	d.SetId(fmt.Sprintf("agent-restart-%s", now.Format("20060102T150405Z")))
 	return diags
 }
 
-// Read: no-op, we don't re-call the API
 func resourceAgentRestartRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
+	return nil
 }
 
-// Delete: no API call – just forget this restart action from state
 func resourceAgentRestartDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
 	d.SetId("")
-	return diags
+	return nil
 }

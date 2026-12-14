@@ -1,10 +1,11 @@
 module github.com/grulicht/terraform-provider-wazuh
 
-go 1.23.0
+go 1.24.0
 
-toolchain go1.23.12
-
-require github.com/hashicorp/terraform-plugin-sdk/v2 v2.37.0
+require (
+	github.com/adversitydotdev/wasabi/v4 v4.14.1
+	github.com/hashicorp/terraform-plugin-sdk/v2 v2.37.0
+)
 
 require (
 	github.com/agext/levenshtein v1.2.2 // indirect
