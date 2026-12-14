@@ -175,8 +175,12 @@ jobs:
           terraform fmt -check
           terraform validate
           terraform apply -auto-approve
+          # PUT /manager/restart is asynchronous; wait for restart to start before polling recovery
+          sleep 10
           for i in {1..30}; do
-            if curl -k -sSf -u wazuh-wui:'MyS3cr37P450r.*-' -X POST https://localhost:55000/security/user/authenticate >/dev/null 2>&1; then
+            TOKEN=$(curl -k -s -u wazuh-wui:'MyS3cr37P450r.*-' -X POST https://localhost:55000/security/user/authenticate | jq -r '.data.token // empty')
+            if [ -n "$TOKEN" ] && curl -k -sSf -H "Authorization: Bearer $TOKEN" https://localhost:55000/manager/status >/dev/null 2>&1; then
+              sleep 3
               echo "Wazuh API recovered after manager restart!"
               break
             fi

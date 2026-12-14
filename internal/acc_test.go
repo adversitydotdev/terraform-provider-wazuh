@@ -59,11 +59,17 @@ func testAccClient(t *testing.T) *APIClient {
 	return client
 }
 
-// testAccWaitForAPI waits until GET /manager/info succeeds (useful after manager/node restarts).
+// testAccWaitForAPI waits until the Wazuh API finishes an asynchronous restart
+// and responds cleanly to two consecutive authenticated status checks.
 func testAccWaitForAPI(t *testing.T, timeout time.Duration) {
 	t.Helper()
+	// PUT /manager/restart and PUT /cluster/restart are asynchronous; give
+	// wazuh-apid a moment to begin shutting down before polling for recovery.
+	time.Sleep(10 * time.Second)
+
 	deadline := time.Now().Add(timeout)
 	var lastErr error
+	consecutiveOK := 0
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		client, err := NewAPIClient(
@@ -78,8 +84,14 @@ func testAccWaitForAPI(t *testing.T, timeout time.Duration) {
 		}
 		cancel()
 		if err == nil {
-			return
+			consecutiveOK++
+			if consecutiveOK >= 2 {
+				return
+			}
+			time.Sleep(2 * time.Second)
+			continue
 		}
+		consecutiveOK = 0
 		lastErr = err
 		time.Sleep(2 * time.Second)
 	}
