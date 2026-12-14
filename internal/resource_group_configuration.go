@@ -32,9 +32,10 @@ func resourceGroupConfiguration() *schema.Resource {
 				Description: "Wazuh group ID (group name).",
 			},
 			"configuration_xml": {
-				Type:        schema.TypeString,
-				Required:    true,
-				Description: "Full XML configuration for the group (content of agent.conf).",
+				Type:             schema.TypeString,
+				Required:         true,
+				DiffSuppressFunc: suppressTrimmedLinesDiff,
+				Description:      "Full XML configuration for the group (content of agent.conf).",
 			},
 		},
 	}

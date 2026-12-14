@@ -52,7 +52,7 @@ resource "wazuh_rule" "test" {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			body, status, err := client.doRawRequest(ctx, http.MethodGet, "/rules/files/"+url.PathEscape(filename), url.Values{"raw": {"true"}}, "", nil)
-			if err == nil && status >= 200 && status < 300 {
+			if err == nil && status >= 200 && status < 300 && !isRawNotFound(status, body) {
 				return fmt.Errorf("wazuh_rule %s still exists after destroy: %s", filename, string(body))
 			}
 			return nil
@@ -99,17 +99,13 @@ func TestAccWazuhDecoder_Lifecycle(t *testing.T) {
 	suffix := testAccUniqueSuffix()
 	filename := fmt.Sprintf("tfacc_decoder_%s.xml", suffix)
 
-	dec1 := `<group name="local,syslog,">
-  <decoder name="tfacc-decoder-v1">
-    <prematch>tfacc-app-v1</prematch>
-  </decoder>
-</group>
+	dec1 := `<decoder name="tfacc-decoder-v1">
+  <prematch>tfacc-app-v1</prematch>
+</decoder>
 `
-	dec2 := `<group name="local,syslog,">
-  <decoder name="tfacc-decoder-v2">
-    <prematch>tfacc-app-v2</prematch>
-  </decoder>
-</group>
+	dec2 := `<decoder name="tfacc-decoder-v2">
+  <prematch>tfacc-app-v2</prematch>
+</decoder>
 `
 
 	cfg := func(xml string) string {
@@ -131,7 +127,7 @@ resource "wazuh_decoder" "test" {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			body, status, err := client.doRawRequest(ctx, http.MethodGet, "/decoders/files/"+url.PathEscape(filename), url.Values{"raw": {"true"}}, "", nil)
-			if err == nil && status >= 200 && status < 300 {
+			if err == nil && status >= 200 && status < 300 && !isRawNotFound(status, body) {
 				return fmt.Errorf("wazuh_decoder %s still exists after destroy: %s", filename, string(body))
 			}
 			return nil
@@ -196,7 +192,7 @@ resource "wazuh_cdb_list" "test" {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			body, status, err := client.doRawRequest(ctx, http.MethodGet, "/lists/files/"+url.PathEscape(filename), url.Values{"raw": {"true"}}, "", nil)
-			if err == nil && status >= 200 && status < 300 {
+			if err == nil && status >= 200 && status < 300 && !isRawNotFound(status, body) {
 				return fmt.Errorf("wazuh_cdb_list %s still exists after destroy: %s", filename, string(body))
 			}
 			return nil

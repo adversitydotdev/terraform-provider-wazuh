@@ -158,7 +158,7 @@ data "wazuh_cdb_lists" "filtered" {
 					resource.TestCheckResourceAttr("data.wazuh_policies.filtered", "policies.0.name", policyName),
 					// 10. wazuh_security_rules
 					resource.TestCheckResourceAttr("data.wazuh_security_rules.filtered", "total_affected", "1"),
-					resource.TestCheckResourceAttr("data.wazuh_security_rules.filtered", "rules.0.name", secRuleName),
+					resource.TestCheckResourceAttr("data.wazuh_security_rules.filtered", "security_rules.0.name", secRuleName),
 					// 11. wazuh_rules
 					resource.TestCheckResourceAttr("data.wazuh_rules.sshd", "total_affected", "1"),
 					resource.TestCheckResourceAttr("data.wazuh_rules.sshd", "rules.0.id", "5710"),

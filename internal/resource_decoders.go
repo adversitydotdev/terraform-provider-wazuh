@@ -88,6 +88,9 @@ func resourceDecoderPut(ctx context.Context, d *schema.ResourceData, meta interf
 	if status < 200 || status >= 300 {
 		return diag.Errorf("failed to upload decoder file '%s': status %d, body: %s", filename, status, string(respBody))
 	}
+	if err := checkRawEnvelopeError(fmt.Sprintf("upload decoder file '%s'", filename), respBody); err != nil {
+		return diag.FromErr(err)
+	}
 
 	d.SetId(filename)
 	return diags

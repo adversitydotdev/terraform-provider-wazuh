@@ -68,6 +68,9 @@ func resourceNodeConfigurationPut(ctx context.Context, d *schema.ResourceData, m
 	if status < 200 || status >= 300 {
 		return diag.Errorf("failed to update configuration for node '%s': status %d, body: %s", nodeID, status, string(body))
 	}
+	if err := checkRawEnvelopeError(fmt.Sprintf("update configuration for node '%s'", nodeID), body); err != nil {
+		return diag.FromErr(err)
+	}
 
 	d.SetId(nodeID)
 	return diags

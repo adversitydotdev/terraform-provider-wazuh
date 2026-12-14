@@ -109,20 +109,22 @@ jobs:
           sudo systemctl enable wazuh-agent
           sudo systemctl start wazuh-agent
 
-      - name: ⏳ Wait for Wazuh agent 001 to become active
+      - name: ⏳ Wait for Wazuh agent 001 to become active and synced
         run: |
           for i in {1..45}; do
             TOKEN=$(curl -k -s -u wazuh-wui:'MyS3cr37P450r.*-' -X POST https://localhost:55000/security/user/authenticate | jq -r '.data.token // empty')
             if [ -n "$TOKEN" ]; then
               STATUS=$(curl -k -s -H "Authorization: Bearer $TOKEN" "https://localhost:55000/agents?agents_list=001" | jq -r '.data.affected_items[0].status // empty')
-              echo "Agent 001 status: ${STATUS:-pending}"
-              if [ "$STATUS" = "active" ]; then
+              SYNCED=$(curl -k -s -H "Authorization: Bearer $TOKEN" "https://localhost:55000/agents/001/group/is_sync" | jq -r '.data.affected_items[0].synced // false')
+              echo "Agent 001 status: ${STATUS:-pending}, synced: ${SYNCED}"
+              if [ "$STATUS" = "active" ] && [ "$SYNCED" = "true" ]; then
+                sleep 10
                 exit 0
               fi
             fi
             sleep 3
           done
-          echo "Agent 001 did not become active in time"
+          echo "Agent 001 did not become active and synced in time"
           exit 1
 
       - name: 🔍 Validate formatting (terraform fmt)
@@ -240,7 +242,7 @@ jobs:
             -v /tmp/wazuh_manager_cluster.conf:/wazuh-config-mount/etc/ossec.conf \
             wazuh/wazuh-manager:4.14.0
 
-      - name: ⏳ Wait for Wazuh API and Cluster Master
+      - name: ⏳ Wait for Wazuh API and Cluster Master (and raise test rate limit)
         run: |
           for i in {1..45}; do
             TOKEN=$(curl -k -s -u wazuh-wui:'MyS3cr37P450r.*-' -X POST https://localhost:55000/security/user/authenticate | jq -r '.data.token // empty')
@@ -248,13 +250,40 @@ jobs:
               NODE=$(curl -k -s -H "Authorization: Bearer $TOKEN" "https://localhost:55000/cluster/nodes" | jq -r '.data.affected_items[0].name // empty')
               echo "Wazuh API ready; cluster node: ${NODE:-starting}"
               if [ -n "$NODE" ]; then
+                break
+              fi
+            fi
+            sleep 3
+          done
+          if [ -z "$NODE" ]; then
+            docker logs wazuh-manager-acc | tail -n 80
+            echo "Wazuh API / cluster master did not start in time"
+            exit 1
+          fi
+
+          # Raise API per-minute rate limit for the intensive acceptance suite
+          docker exec wazuh-manager-acc /var/ossec/framework/python/bin/python3 -c '
+          import yaml
+          p = "/var/ossec/api/configuration/api.yaml"
+          cfg = yaml.safe_load(open(p)) or {}
+          cfg.setdefault("access", {})["max_request_per_minute"] = 3000
+          cfg["access"]["max_login_attempts"] = 500
+          open(p, "w").write(yaml.safe_dump(cfg))
+          '
+          docker exec wazuh-manager-acc /var/ossec/bin/wazuh-control restart
+
+          for i in {1..45}; do
+            TOKEN=$(curl -k -s -u wazuh-wui:'MyS3cr37P450r.*-' -X POST https://localhost:55000/security/user/authenticate | jq -r '.data.token // empty')
+            if [ -n "$TOKEN" ]; then
+              NODE=$(curl -k -s -H "Authorization: Bearer $TOKEN" "https://localhost:55000/cluster/nodes" | jq -r '.data.affected_items[0].name // empty')
+              if [ -n "$NODE" ]; then
+                echo "Wazuh API restarted with raised rate limits; cluster node: $NODE"
                 exit 0
               fi
             fi
             sleep 3
           done
-          docker logs wazuh-manager-acc | tail -n 80
-          echo "Wazuh API / cluster master did not start in time"
+          echo "Wazuh API did not recover after raising rate limit"
           exit 1
 
       - name: 🧑‍💻 Install and Connect Wazuh Agent

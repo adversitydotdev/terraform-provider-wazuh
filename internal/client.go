@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,27 +34,80 @@ type APIClient struct {
 }
 
 // authTransport is a thread-safe http.RoundTripper that injects Wazuh JWT bearer
-// tokens and transparently re-authenticates once on HTTP 401 (e.g. after 15-min
-// token expiration or after PUT /security/config revokes active tokens).
+// tokens, transparently re-authenticates once on HTTP 401 (e.g. after 15-min
+// token expiration or after PUT /security/config revokes active tokens), and
+// retries HTTP 429 rate-limit responses with bounded exponential backoff.
 type authTransport struct {
-	base     http.RoundTripper
-	endpoint string
-	user     string
-	password string
+	base           http.RoundTripper
+	endpoint       string
+	user           string
+	password       string
+	retryBaseDelay time.Duration
 
 	mu    sync.Mutex
 	token string
 }
 
-func (t *authTransport) authenticate(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint+"/security/user/authenticate", nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to build auth request: %w", err)
-	}
-	req.SetBasicAuth(t.user, t.password)
-	req.Header.Set("Content-Type", "application/json")
+const maxRateLimitRetries = 4
 
-	resp, err := t.base.RoundTrip(req)
+func (t *authTransport) rateLimitDelay(attempt int, resp *http.Response) time.Duration {
+	if resp != nil {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				return time.Duration(secs) * time.Second
+			}
+		}
+	}
+	base := t.retryBaseDelay
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	return base << attempt
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (t *authTransport) doWith429Retry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := t.base.RoundTrip(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusTooManyRequests || attempt >= maxRateLimitRetries {
+			return resp, nil
+		}
+		delay := t.rateLimitDelay(attempt, resp)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if err := sleepWithContext(ctx, delay); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (t *authTransport) authenticate(ctx context.Context) (string, error) {
+	resp, err := t.doWith429Retry(ctx, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint+"/security/user/authenticate", nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build auth request: %w", err)
+		}
+		req.SetBasicAuth(t.user, t.password)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to perform authentication request: %w", err)
 	}
@@ -151,7 +205,9 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	resp, err := t.base.RoundTrip(cloneWithToken(tok))
+	resp, err := t.doWith429Retry(req.Context(), func() (*http.Request, error) {
+		return cloneWithToken(tok), nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +225,9 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	return t.base.RoundTrip(cloneWithToken(newTok))
+	return t.doWith429Retry(req.Context(), func() (*http.Request, error) {
+		return cloneWithToken(newTok), nil
+	})
 }
 
 // NewAPIClient creates an authenticated APIClient backed by wasabi and an
@@ -358,29 +416,107 @@ func isNotFoundResponse(httpResp *http.Response, err error) bool {
 }
 
 // isRawNotFound returns true when a raw file/configuration GET indicates that
-// the target file or group does not exist on Wazuh (HTTP 404, or HTTP 400/500
-// with a Wazuh "does not exist" / "not found" JSON error envelope).
+// the target file or group does not exist on Wazuh. Wazuh may signal missing
+// files via HTTP 404, HTTP 400+, or even HTTP 200 with a JSON error envelope
+// (e.g. error=1, total_affected_items=0, failed_items error codes 1415/1503/1802).
 func isRawNotFound(status int, body []byte) bool {
 	if status == http.StatusNotFound {
 		return true
 	}
-	if status < 400 || len(body) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return false
 	}
+
+	// Check Wazuh error envelope (both 4xx RequestError and 200 action envelope with failed_items).
 	var errResp struct {
-		Title  string `json:"title"`
-		Detail string `json:"detail"`
-		Error  int    `json:"error"`
+		Title   string `json:"title"`
+		Detail  string `json:"detail"`
+		Message string `json:"message"`
+		Error   int    `json:"error"`
+		Data    struct {
+			TotalAffected int `json:"total_affected_items"`
+			TotalFailed   int `json:"total_failed_items"`
+			FailedItems   []struct {
+				Error struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			} `json:"failed_items"`
+		} `json:"data"`
 	}
-	if json.Unmarshal(body, &errResp) != nil {
+	if json.Unmarshal(trimmed, &errResp) != nil {
 		return false
 	}
-	switch errResp.Error {
-	case 1006, 1405, 1500, 1710, 1800:
-		return true
+
+	isNotFoundCode := func(code int) bool {
+		switch code {
+		case 1006, 1405, 1415, 1500, 1503, 1710, 1800, 1802:
+			return true
+		}
+		return false
 	}
-	combined := strings.ToLower(errResp.Title + " " + errResp.Detail)
-	return strings.Contains(combined, "does not exist") || strings.Contains(combined, "not found")
+
+	if status >= 400 {
+		if isNotFoundCode(errResp.Error) {
+			return true
+		}
+		combined := strings.ToLower(errResp.Title + " " + errResp.Detail + " " + errResp.Message)
+		return strings.Contains(combined, "does not exist") || strings.Contains(combined, "not found")
+	}
+
+	// HTTP 2xx with JSON error envelope (e.g. GET /rules|decoders|lists/files/{name}?raw=true on missing file).
+	if errResp.Error != 0 && errResp.Data.TotalAffected == 0 {
+		for _, fi := range errResp.Data.FailedItems {
+			if isNotFoundCode(fi.Error.Code) {
+				return true
+			}
+			msg := strings.ToLower(fi.Error.Message)
+			if strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist") {
+				return true
+			}
+		}
+		if errResp.Data.TotalFailed > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// checkRawEnvelopeError returns a descriptive error if a 2xx JSON response body
+// from a raw PUT/POST endpoint contains a non-zero Wazuh "error" field.
+func checkRawEnvelopeError(op string, body []byte) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var env struct {
+		Error   int    `json:"error"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(trimmed, &env) != nil {
+		return nil
+	}
+	if env.Error != 0 {
+		return fmt.Errorf("%s: Wazuh API returned error %d: %s", op, env.Error, string(trimmed))
+	}
+	return nil
+}
+
+// suppressTrimmedLinesDiff suppresses whitespace/indentation-only XML diffs
+// (e.g. Wazuh re-indenting agent.conf on PUT /groups/{group_id}/configuration).
+func suppressTrimmedLinesDiff(_, oldVal, newVal string, _ *schema.ResourceData) bool {
+	normalize := func(s string) string {
+		lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+		out := make([]string, 0, len(lines))
+		for _, l := range lines {
+			if t := strings.TrimSpace(l); t != "" {
+				out = append(out, t)
+			}
+		}
+		return strings.Join(out, "\n")
+	}
+	return normalize(oldVal) == normalize(newVal)
 }
 
 // suppressEquivalentJSON is a schema.SchemaDiffSuppressFunc that treats two
