@@ -124,6 +124,7 @@ jobs:
             "manager_configuration"
             "rule"
             "syscheck"
+            "rootcheck"
             "agent_group"
             "agent_reconnect"
             "agent_restart"
@@ -133,7 +134,6 @@ jobs:
             "security_config"
             "security_rule_policy_role_user"
             "agent"
-            "rootcheck"
             "data_sources"
           )
 
