@@ -48,9 +48,25 @@ type authTransport struct {
 	token string
 }
 
-const maxRateLimitRetries = 4
+const maxTransientRetries = 5
 
-func (t *authTransport) rateLimitDelay(attempt int, resp *http.Response) time.Duration {
+func isDaemonRestarting500(status int, body []byte) bool {
+	if status < 500 || status >= 600 || len(body) == 0 {
+		return false
+	}
+	var errResp struct {
+		Error  int    `json:"error"`
+		Detail string `json:"detail"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(body), &errResp) == nil {
+		if errResp.Error == 1017 || strings.Contains(strings.ToLower(errResp.Detail), "not ready yet") {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *authTransport) retryDelay(attempt int, resp *http.Response) time.Duration {
 	if resp != nil {
 		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
 			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
@@ -62,7 +78,7 @@ func (t *authTransport) rateLimitDelay(attempt int, resp *http.Response) time.Du
 	if base <= 0 {
 		base = 2 * time.Second
 	}
-	return base << attempt
+	return base * time.Duration(attempt+1)
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
@@ -76,7 +92,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (t *authTransport) doWith429Retry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
+func (t *authTransport) doWithTransientRetry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
 		req, err := buildReq()
 		if err != nil {
@@ -86,20 +102,40 @@ func (t *authTransport) doWith429Retry(ctx context.Context, buildReq func() (*ht
 		if err != nil {
 			return nil, err
 		}
-		if resp.StatusCode != http.StatusTooManyRequests || attempt >= maxRateLimitRetries {
+
+		if attempt >= maxTransientRetries {
 			return resp, nil
 		}
-		delay := t.rateLimitDelay(attempt, resp)
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if err := sleepWithContext(ctx, delay); err != nil {
-			return nil, err
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			delay := t.retryDelay(attempt, resp)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if err := sleepWithContext(ctx, delay); err != nil {
+				return nil, err
+			}
+			continue
 		}
+
+		if resp.StatusCode >= 500 && resp.StatusCode < 600 {
+			body, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr == nil && isDaemonRestarting500(resp.StatusCode, body) {
+				delay := t.retryDelay(attempt, resp)
+				if err := sleepWithContext(ctx, delay); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+		}
+
+		return resp, nil
 	}
 }
 
 func (t *authTransport) authenticate(ctx context.Context) (string, error) {
-	resp, err := t.doWith429Retry(ctx, func() (*http.Request, error) {
+	resp, err := t.doWithTransientRetry(ctx, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint+"/security/user/authenticate", nil)
 		if err != nil {
 			return nil, fmt.Errorf("failed to build auth request: %w", err)
@@ -205,7 +241,7 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	resp, err := t.doWith429Retry(req.Context(), func() (*http.Request, error) {
+	resp, err := t.doWithTransientRetry(req.Context(), func() (*http.Request, error) {
 		return cloneWithToken(tok), nil
 	})
 	if err != nil {
@@ -225,7 +261,7 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	return t.doWith429Retry(req.Context(), func() (*http.Request, error) {
+	return t.doWithTransientRetry(req.Context(), func() (*http.Request, error) {
 		return cloneWithToken(newTok), nil
 	})
 }

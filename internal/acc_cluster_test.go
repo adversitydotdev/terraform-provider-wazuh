@@ -114,6 +114,11 @@ resource "wazuh_node_restart" "this" {
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("wazuh_node_restart.this", "total_affected", "1"),
 					resource.TestCheckResourceAttrSet("wazuh_node_restart.this", "message"),
+					func(_ *terraform.State) error {
+						// Wait for Wazuh daemons to finish restarting before post-apply refresh/destroy.
+						testAccWaitForAPI(t, 90*time.Second)
+						return nil
+					},
 				),
 			},
 		},

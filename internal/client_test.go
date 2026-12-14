@@ -221,4 +221,10 @@ func TestIsRawNotFoundAndDiffSuppressors(t *testing.T) {
 	if !suppressTrimmedLinesDiff("", "<agent_config>\n    <localfile/>\n  </agent_config>", "<agent_config>\n  <localfile/>\n</agent_config>\n", nil) {
 		t.Fatalf("expected indentation-only XML difference to suppress diff")
 	}
+	if !isDaemonRestarting500(http.StatusInternalServerError, []byte(`{"error":1017,"detail":"Some Wazuh daemons are not ready yet"}`)) {
+		t.Fatalf("expected HTTP 500 error 1017 to be treated as transient daemon restart")
+	}
+	if isDaemonRestarting500(http.StatusInternalServerError, []byte(`{"error":9999,"detail":"fatal error"}`)) {
+		t.Fatalf("expected non-1017 HTTP 500 not to be treated as transient daemon restart")
+	}
 }

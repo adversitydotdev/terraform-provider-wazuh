@@ -330,7 +330,14 @@ func TestAccZZZWazuhManagerRestart(t *testing.T) {
 				Config: testAccProviderConfig() + `
 resource "wazuh_manager_restart" "this" {}
 `,
-				Check: resource.TestCheckResourceAttrSet("wazuh_manager_restart.this", "message"),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrSet("wazuh_manager_restart.this", "message"),
+					func(_ *terraform.State) error {
+						// Wait for Wazuh daemons to finish restarting before post-apply refresh/destroy.
+						testAccWaitForAPI(t, 90*time.Second)
+						return nil
+					},
+				),
 			},
 		},
 	})
