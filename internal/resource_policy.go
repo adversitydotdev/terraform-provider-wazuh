@@ -35,9 +35,10 @@ func resourcePolicy() *schema.Resource {
 				Description: "Policy name (≤ 64 characters). Should be unique to allow reliable lookup on creation.",
 			},
 			"policy": {
-				Type:        schema.TypeString,
-				Required:    true,
-				Description: "JSON-encoded policy definition as expected by Wazuh (e.g. via jsonencode()).",
+				Type:             schema.TypeString,
+				Required:         true,
+				DiffSuppressFunc: suppressEquivalentJSON,
+				Description:      "JSON-encoded policy definition as expected by Wazuh (e.g. via jsonencode()).",
 			},
 			"policy_id": {
 				Type:        schema.TypeString,

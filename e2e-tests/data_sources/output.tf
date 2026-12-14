@@ -14,6 +14,10 @@ output "manager_agent_name" {
   value = data.wazuh_agent.manager.name
 }
 
+output "agent_key_populated" {
+  value = nonsensitive(length(data.wazuh_agent_key.agent.key) > 0)
+}
+
 output "wui_user_id" {
   value = data.wazuh_users.wui.users[0].id
 }

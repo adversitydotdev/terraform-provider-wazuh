@@ -48,7 +48,7 @@ jobs:
         with:
           terraform_version: 1.6.6
 
-      - name: 🧪 Run Terraform E2E tests
+      - name: 🧪 Run Terraform E2E tests (pre-agent)
         run: |
           APPLY_ONLY_DIRS=("group_configuration")
           FULL_CYCLE_DIRS=("group")
@@ -61,6 +61,7 @@ jobs:
               terraform fmt -check
               terraform validate
               terraform apply -auto-approve
+              terraform plan -detailed-exitcode
               terraform destroy -auto-approve
               cd -
             fi
@@ -74,6 +75,7 @@ jobs:
               terraform fmt -check
               terraform validate
               terraform apply -auto-approve
+              terraform plan -detailed-exitcode
               cd -
             fi
           done
@@ -107,8 +109,21 @@ jobs:
           sudo systemctl enable wazuh-agent
           sudo systemctl start wazuh-agent
 
-      - name: Check for connect Wazuh agent to Wazuh GUI
-        run: sleep 60
+      - name: ⏳ Wait for Wazuh agent 001 to become active
+        run: |
+          for i in {1..45}; do
+            TOKEN=$(curl -k -s -u wazuh-wui:'MyS3cr37P450r.*-' -X POST https://localhost:55000/security/user/authenticate | jq -r '.data.token // empty')
+            if [ -n "$TOKEN" ]; then
+              STATUS=$(curl -k -s -H "Authorization: Bearer $TOKEN" "https://localhost:55000/agents?agents_list=001" | jq -r '.data.affected_items[0].status // empty')
+              echo "Agent 001 status: ${STATUS:-pending}"
+              if [ "$STATUS" = "active" ]; then
+                exit 0
+              fi
+            fi
+            sleep 3
+          done
+          echo "Agent 001 did not become active in time"
+          exit 1
 
       - name: 🔍 Validate formatting (terraform fmt)
         run: terraform fmt -check -recursive
@@ -125,6 +140,7 @@ jobs:
             "rule"
             "syscheck"
             "rootcheck"
+            "data_sources"
             "agent_group"
             "agent_reconnect"
             "agent_restart"
@@ -134,7 +150,6 @@ jobs:
             "security_config"
             "security_rule_policy_role_user"
             "agent"
-            "data_sources"
           )
 
           for dir in "${FULL_CYCLE_DIRS[@]}"; do
@@ -145,7 +160,142 @@ jobs:
               terraform fmt -check
               terraform validate
               terraform apply -auto-approve
+              terraform plan -detailed-exitcode
               terraform destroy -auto-approve
               cd -
             fi
           done
+
+      - name: 🧪 Run Manager Restart E2E test
+        run: |
+          cd "e2e-tests/manager_restart"
+          terraform init -input=false
+          terraform fmt -check
+          terraform validate
+          terraform apply -auto-approve
+          for i in {1..30}; do
+            if curl -k -sSf -u wazuh-wui:'MyS3cr37P450r.*-' -X POST https://localhost:55000/security/user/authenticate >/dev/null 2>&1; then
+              echo "Wazuh API recovered after manager restart!"
+              break
+            fi
+            sleep 3
+          done
+          terraform plan -detailed-exitcode
+          terraform destroy -auto-approve
+
+  acc-tests:
+    name: Acceptance Tests (TF_ACC=1, Cluster + Agent)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: ⬇️ Checkout code
+        uses: actions/checkout@v4
+
+      - name: 🔧 Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: ⬇️ Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.6
+          terraform_wrapper: false
+
+      - name: 🐳 Start Wazuh Manager 4.14.0 (Cluster Master Enabled)
+        run: |
+          python3 - <<'PY'
+          import re
+          src = open("docker/config/wazuh_cluster/wazuh_manager.conf").read()
+          src = re.sub(
+              r"(<cluster>.*?</cluster>)",
+              lambda m: m.group(1)
+                  .replace("<disabled>yes</disabled>", "<disabled>no</disabled>")
+                  .replace("<node>wazuh.manager</node>", "<node>127.0.0.1</node>"),
+              src,
+              flags=re.S,
+          )
+          src = re.sub(
+              r"(<indexer>.*?</indexer>)",
+              "<indexer>\n    <enabled>no</enabled>\n  </indexer>",
+              src,
+              flags=re.S,
+          )
+          src = re.sub(
+              r"(<vulnerability-detection>.*?</vulnerability-detection>)",
+              "<vulnerability-detection>\n    <enabled>no</enabled>\n  </vulnerability-detection>",
+              src,
+              flags=re.S,
+          )
+          open("/tmp/wazuh_manager_cluster.conf", "w").write(src)
+          PY
+
+          docker run -d --name wazuh-manager-acc \
+            --hostname wazuh.manager \
+            -p 1514:1514 \
+            -p 1515:1515 \
+            -p 55000:55000 \
+            -e API_USERNAME=wazuh-wui \
+            -e API_PASSWORD='MyS3cr37P450r.*-' \
+            -v /tmp/wazuh_manager_cluster.conf:/wazuh-config-mount/etc/ossec.conf \
+            wazuh/wazuh-manager:4.14.0
+
+      - name: ⏳ Wait for Wazuh API and Cluster Master
+        run: |
+          for i in {1..45}; do
+            TOKEN=$(curl -k -s -u wazuh-wui:'MyS3cr37P450r.*-' -X POST https://localhost:55000/security/user/authenticate | jq -r '.data.token // empty')
+            if [ -n "$TOKEN" ]; then
+              NODE=$(curl -k -s -H "Authorization: Bearer $TOKEN" "https://localhost:55000/cluster/nodes" | jq -r '.data.affected_items[0].name // empty')
+              echo "Wazuh API ready; cluster node: ${NODE:-starting}"
+              if [ -n "$NODE" ]; then
+                exit 0
+              fi
+            fi
+            sleep 3
+          done
+          docker logs wazuh-manager-acc | tail -n 80
+          echo "Wazuh API / cluster master did not start in time"
+          exit 1
+
+      - name: 🧑‍💻 Install and Connect Wazuh Agent
+        env:
+          WAZUH_MANAGER: "127.0.0.1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnupg apt-transport-https
+          curl -s https://packages.wazuh.com/key/GPG-KEY-WAZUH | \
+            sudo gpg --no-default-keyring --keyring gnupg-ring:/usr/share/keyrings/wazuh.gpg --import
+          sudo chmod 644 /usr/share/keyrings/wazuh.gpg
+          echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" | \
+            sudo tee /etc/apt/sources.list.d/wazuh.list
+          sudo apt-get update
+          sudo WAZUH_MANAGER="${WAZUH_MANAGER}" apt-get install -y wazuh-agent
+          sudo systemctl enable wazuh-agent
+          sudo systemctl start wazuh-agent
+
+          for i in {1..45}; do
+            TOKEN=$(curl -k -s -u wazuh-wui:'MyS3cr37P450r.*-' -X POST https://localhost:55000/security/user/authenticate | jq -r '.data.token // empty')
+            if [ -n "$TOKEN" ]; then
+              STATUS=$(curl -k -s -H "Authorization: Bearer $TOKEN" "https://localhost:55000/agents?agents_list=001" | jq -r '.data.affected_items[0].status // empty')
+              echo "Agent 001 status: ${STATUS:-pending}"
+              if [ "$STATUS" = "active" ]; then
+                exit 0
+              fi
+            fi
+            sleep 3
+          done
+          echo "Agent 001 did not become active in time"
+          exit 1
+
+      - name: 🧪 Run Full Terraform Acceptance Test Suite (TF_ACC=1)
+        env:
+          TF_ACC: "1"
+          WAZUH_ENDPOINT: "https://localhost:55000"
+          WAZUH_USER: "wazuh-wui"
+          WAZUH_PASSWORD: "MyS3cr37P450r.*-"
+          WAZUH_SKIP_SSL_VERIFY: "true"
+          WAZUH_TEST_CLUSTER: "1"
+          WAZUH_TEST_AGENT_ID: "001"
+        run: |
+          go test -v -count=1 -timeout 20m ./internal/... -run '^TestAccWazuh'
+          go test -v -count=1 -timeout 10m ./internal/... -run '^TestAccZZZ'

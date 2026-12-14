@@ -117,7 +117,7 @@ func resourceDecoderRead(ctx context.Context, d *schema.ResourceData, meta inter
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	if status == http.StatusNotFound {
+	if isRawNotFound(status, body) {
 		d.SetId("")
 		return diags
 	}

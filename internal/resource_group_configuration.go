@@ -84,18 +84,21 @@ func resourceGroupConfigurationRead(ctx context.Context, d *schema.ResourceData,
 	var diags diag.Diagnostics
 
 	groupID := d.Id()
+	query := url.Values{}
+	query.Set("raw", "true")
+
 	body, status, err := client.doRawRequest(
 		ctx,
 		http.MethodGet,
-		"/groups/"+url.PathEscape(groupID)+"/configuration",
-		nil,
+		"/groups/"+url.PathEscape(groupID)+"/files/agent.conf",
+		query,
 		"",
 		nil,
 	)
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	if status == http.StatusNotFound {
+	if isRawNotFound(status, body) {
 		d.SetId("")
 		return diags
 	}

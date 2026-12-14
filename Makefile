@@ -22,6 +22,8 @@ help:
 	@echo "  down                   Stop Docker Compose services"
 	@echo "  go-fmt-check           Check formatting of Go source files"
 	@echo "  go-fmt                 Format Go source files"
+	@echo "  test                   Run unit tests with race detector"
+	@echo "  test-acc               Run live TF_ACC acceptance tests against Wazuh"
 	@echo ""
 	@echo "Environment:"
 	@echo "  TDIR                   Directory to run Terraform/OpenTofu in (set internally)"
@@ -156,3 +158,12 @@ go-fmt:
 	@echo "Formatting Go code..."
 	@find . -type f -name '*.go' 2>/dev/null | xargs gofmt -s -w
 	@echo "Done."
+
+.PHONY: test
+test:
+	go test -race -v ./...
+
+.PHONY: test-acc
+test-acc:
+	TF_ACC=1 go test -v -count=1 -timeout 20m ./internal/... -run '^TestAccWazuh'
+	TF_ACC=1 go test -v -count=1 -timeout 10m ./internal/... -run '^TestAccZZZ'

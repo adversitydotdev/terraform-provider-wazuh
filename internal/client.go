@@ -10,11 +10,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
 
 	wasabi "github.com/adversitydotdev/wasabi/v4"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 // APIClient wraps a wasabi OpenAPI client and an auto-refreshing JWT HTTP client
@@ -353,6 +355,49 @@ func isNotFoundResponse(httpResp *http.Response, err error) bool {
 		return env.Data.TotalAffected == 0 && len(env.Data.AffectedItems) == 0
 	}
 	return false
+}
+
+// isRawNotFound returns true when a raw file/configuration GET indicates that
+// the target file or group does not exist on Wazuh (HTTP 404, or HTTP 400/500
+// with a Wazuh "does not exist" / "not found" JSON error envelope).
+func isRawNotFound(status int, body []byte) bool {
+	if status == http.StatusNotFound {
+		return true
+	}
+	if status < 400 || len(body) == 0 {
+		return false
+	}
+	var errResp struct {
+		Title  string `json:"title"`
+		Detail string `json:"detail"`
+		Error  int    `json:"error"`
+	}
+	if json.Unmarshal(body, &errResp) != nil {
+		return false
+	}
+	switch errResp.Error {
+	case 1006, 1405, 1500, 1710, 1800:
+		return true
+	}
+	combined := strings.ToLower(errResp.Title + " " + errResp.Detail)
+	return strings.Contains(combined, "does not exist") || strings.Contains(combined, "not found")
+}
+
+// suppressEquivalentJSON is a schema.SchemaDiffSuppressFunc that treats two
+// JSON strings as equal when they unmarshal to semantically identical values,
+// ignoring key ordering and formatting whitespace.
+func suppressEquivalentJSON(_, oldVal, newVal string, _ *schema.ResourceData) bool {
+	if strings.TrimSpace(oldVal) == strings.TrimSpace(newVal) {
+		return true
+	}
+	var o, n interface{}
+	if err := json.Unmarshal([]byte(oldVal), &o); err != nil {
+		return false
+	}
+	if err := json.Unmarshal([]byte(newVal), &n); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(o, n)
 }
 
 func expandInt32Slice(raw []interface{}) []int32 {
