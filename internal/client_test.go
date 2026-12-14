@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type handlerRoundTripper struct {
@@ -167,5 +168,63 @@ func TestIsNotFoundResponseHandlesSimpleApiErrorFallback(t *testing.T) {
 	}
 	if !isNotFoundResponse(httpResp, err) {
 		t.Fatalf("expected isNotFoundResponse=true for failed_items with total_affected_items=0; err=%v", err)
+	}
+}
+
+func TestAPIClientRetriesOn429(t *testing.T) {
+	var attempts atomic.Int32
+	client := newMockAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/security/user/authenticate" {
+			_, _ = w.Write([]byte(`{"data":{"token":"tok"},"error":0}`))
+			return
+		}
+		n := attempts.Add(1)
+		if n <= 2 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"title":"Too Many Requests","error":6001}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"title":"Wazuh API REST","api_version":"4.14.1"},"error":0}`))
+	})
+	client.auth.retryBaseDelay = 1 * time.Millisecond
+
+	res, _, err := client.API.APIInfoAPI.ApiControllersDefaultControllerDefaultInfo(context.Background()).Execute()
+	if err != nil {
+		t.Fatalf("expected request to succeed after 429 retries, got: %v", err)
+	}
+	if got := res.Data.GetApiVersion(); got != "4.14.1" {
+		t.Fatalf("api_version = %q, want 4.14.1", got)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts (two 429s + success), got %d", attempts.Load())
+	}
+}
+
+func TestIsRawNotFoundAndDiffSuppressors(t *testing.T) {
+	notFound200 := []byte(`{"data":{"affected_items":[],"total_affected_items":0,"total_failed_items":1,"failed_items":[{"error":{"code":1415,"message":"Rules file not found: x.xml"},"id":["x.xml"]}]},"message":"No rule was returned","error":1}`)
+	if !isRawNotFound(http.StatusOK, notFound200) {
+		t.Fatalf("expected HTTP 200 Wazuh code 1415 envelope to be detected as not found")
+	}
+	if isRawNotFound(http.StatusOK, []byte(`<group name="local,"></group>`)) {
+		t.Fatalf("expected valid XML not to be treated as not found")
+	}
+	if err := checkRawEnvelopeError("upload", notFound200); err == nil {
+		t.Fatalf("expected checkRawEnvelopeError to report error for error=1 envelope")
+	}
+	if err := checkRawEnvelopeError("upload", []byte(`{"error":0,"message":"ok"}`)); err != nil {
+		t.Fatalf("unexpected error for error=0 envelope: %v", err)
+	}
+	if !suppressEquivalentJSON("", `{"b":2,"a":[1,2]}`, "{\n  \"a\": [1, 2],\n  \"b\": 2\n}", nil) {
+		t.Fatalf("expected semantically equal JSON to suppress diff")
+	}
+	if !suppressTrimmedLinesDiff("", "<agent_config>\n    <localfile/>\n  </agent_config>", "<agent_config>\n  <localfile/>\n</agent_config>\n", nil) {
+		t.Fatalf("expected indentation-only XML difference to suppress diff")
+	}
+	if !isDaemonRestarting500(http.StatusInternalServerError, []byte(`{"error":1017,"detail":"Some Wazuh daemons are not ready yet"}`)) {
+		t.Fatalf("expected HTTP 500 error 1017 to be treated as transient daemon restart")
+	}
+	if isDaemonRestarting500(http.StatusInternalServerError, []byte(`{"error":9999,"detail":"fatal error"}`)) {
+		t.Fatalf("expected non-1017 HTTP 500 not to be treated as transient daemon restart")
 	}
 }

@@ -32,9 +32,10 @@ func resourceGroupConfiguration() *schema.Resource {
 				Description: "Wazuh group ID (group name).",
 			},
 			"configuration_xml": {
-				Type:        schema.TypeString,
-				Required:    true,
-				Description: "Full XML configuration for the group (content of agent.conf).",
+				Type:             schema.TypeString,
+				Required:         true,
+				DiffSuppressFunc: suppressTrimmedLinesDiff,
+				Description:      "Full XML configuration for the group (content of agent.conf).",
 			},
 		},
 	}
@@ -84,18 +85,21 @@ func resourceGroupConfigurationRead(ctx context.Context, d *schema.ResourceData,
 	var diags diag.Diagnostics
 
 	groupID := d.Id()
+	query := url.Values{}
+	query.Set("raw", "true")
+
 	body, status, err := client.doRawRequest(
 		ctx,
 		http.MethodGet,
-		"/groups/"+url.PathEscape(groupID)+"/configuration",
-		nil,
+		"/groups/"+url.PathEscape(groupID)+"/files/agent.conf",
+		query,
 		"",
 		nil,
 	)
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	if status == http.StatusNotFound {
+	if isRawNotFound(status, body) {
 		d.SetId("")
 		return diags
 	}

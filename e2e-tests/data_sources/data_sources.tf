@@ -10,6 +10,10 @@ data "wazuh_agent" "manager" {
   agent_id = "000"
 }
 
+data "wazuh_agent_key" "agent" {
+  agent_id = "001"
+}
+
 data "wazuh_groups" "all" {
   limit = 10
 }

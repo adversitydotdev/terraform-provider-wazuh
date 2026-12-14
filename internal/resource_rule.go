@@ -89,6 +89,9 @@ func upsertRule(ctx context.Context, d *schema.ResourceData, meta interface{}) d
 	if status < 200 || status >= 300 {
 		return diag.Errorf("failed to upload rules file '%s': status %d, body: %s", filename, status, string(respBody))
 	}
+	if err := checkRawEnvelopeError(fmt.Sprintf("upload rules file '%s'", filename), respBody); err != nil {
+		return diag.FromErr(err)
+	}
 
 	d.SetId(filename)
 	return diags
@@ -116,7 +119,7 @@ func resourceRuleRead(ctx context.Context, d *schema.ResourceData, meta interfac
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	if status == http.StatusNotFound {
+	if isRawNotFound(status, body) {
 		d.SetId("")
 		return diags
 	}

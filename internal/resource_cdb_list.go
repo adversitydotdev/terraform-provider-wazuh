@@ -78,6 +78,9 @@ func resourceCDBListPut(ctx context.Context, d *schema.ResourceData, meta interf
 	if status < 200 || status >= 300 {
 		return diag.Errorf("failed to upload CDB list file '%s': status %d, body: %s", filename, status, string(respBody))
 	}
+	if err := checkRawEnvelopeError(fmt.Sprintf("upload CDB list file '%s'", filename), respBody); err != nil {
+		return diag.FromErr(err)
+	}
 
 	d.SetId(filename)
 	return diags
@@ -102,7 +105,7 @@ func resourceCDBListRead(ctx context.Context, d *schema.ResourceData, meta inter
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	if status == http.StatusNotFound {
+	if isRawNotFound(status, body) {
 		d.SetId("")
 		return diags
 	}

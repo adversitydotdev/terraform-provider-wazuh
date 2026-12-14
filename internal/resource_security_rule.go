@@ -35,9 +35,10 @@ func resourceSecurityRule() *schema.Resource {
 				Description: "Security rule name (<= 64 characters).",
 			},
 			"rule": {
-				Type:        schema.TypeString,
-				Required:    true,
-				Description: "JSON-encoded security rule body as expected by the Wazuh API.",
+				Type:             schema.TypeString,
+				Required:         true,
+				DiffSuppressFunc: suppressEquivalentJSON,
+				Description:      "JSON-encoded security rule body as expected by the Wazuh API.",
 			},
 			"rule_id": {
 				Type:        schema.TypeString,
