@@ -1,13 +1,10 @@
 package internal
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
 
+	wasabi "github.com/adversitydotdev/wasabi/v4"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
@@ -22,6 +19,13 @@ func resourceSecurityConfig() *schema.Resource {
 		ReadContext:   resourceSecurityConfigRead,
 		UpdateContext: resourceSecurityConfigUpdate,
 		DeleteContext: resourceSecurityConfigDelete,
+
+		Importer: &schema.ResourceImporter{
+			StateContext: func(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
+				d.SetId("security_config")
+				return []*schema.ResourceData{d}, nil
+			},
+		},
 
 		Schema: map[string]*schema.Schema{
 			"auth_token_exp_timeout": {
@@ -40,135 +44,86 @@ func resourceSecurityConfig() *schema.Resource {
 	}
 }
 
-// helper: build payload for PUT /security/config
-func buildSecurityConfigPayload(d *schema.ResourceData) (map[string]interface{}, bool) {
-	payload := make(map[string]interface{})
+func buildSecurityConfigPayload(d *schema.ResourceData) (wasabi.SecurityConfiguration, bool) {
+	cfg := *wasabi.NewSecurityConfiguration()
+	hasFields := false
 
 	if v, ok := d.GetOk("auth_token_exp_timeout"); ok {
 		timeout := v.(int)
 		if timeout > 0 {
-			payload["auth_token_exp_timeout"] = timeout
+			cfg.SetAuthTokenExpTimeout(int32(timeout))
+			hasFields = true
 		}
 	}
 
 	if v, ok := d.GetOk("rbac_mode"); ok {
 		mode := v.(string)
 		if mode != "" {
-			payload["rbac_mode"] = mode
+			cfg.SetRbacMode(mode)
+			hasFields = true
 		}
 	}
 
-	return payload, len(payload) > 0
+	return cfg, hasFields
 }
 
 func resourceSecurityConfigCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 
-	payload, hasFields := buildSecurityConfigPayload(d)
-
+	cfg, hasFields := buildSecurityConfigPayload(d)
 	if !hasFields {
 		d.SetId("security_config")
 		return resourceSecurityConfigRead(ctx, d, meta)
 	}
 
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return diag.FromErr(err)
+	_, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerPutSecurityConfig(ctx).
+		SecurityConfiguration(cfg).
+		Execute()
+	env, envErr := readActionEnvelope("update security config", httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
+	}
+	if env.Error != 0 {
+		return diag.Errorf("security config returned error code %d (%s)", env.Error, env.Message)
 	}
 
-	urlStr := fmt.Sprintf("%s/security/config", client.Endpoint)
+	// Wazuh revokes all previously issued JWT tokens when security config changes.
+	client.InvalidateToken()
 
-	req, err := http.NewRequestWithContext(ctx, "PUT", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to update security config: status %d, body: %s", resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-	_ = json.Unmarshal(respBody, &result)
-
-	if result.Error != 0 {
-		return diag.Errorf("security config returned error code %d (%s)", result.Error, result.Message)
-	}
-
-	// Singleton ID
 	d.SetId("security_config")
-	if v, ok := payload["auth_token_exp_timeout"]; ok {
-		_ = d.Set("auth_token_exp_timeout", v)
+	if cfg.HasAuthTokenExpTimeout() {
+		_ = d.Set("auth_token_exp_timeout", int(cfg.GetAuthTokenExpTimeout()))
 	}
-	if v, ok := payload["rbac_mode"]; ok {
-		_ = d.Set("rbac_mode", v)
+	if cfg.HasRbacMode() {
+		_ = d.Set("rbac_mode", cfg.GetRbacMode())
 	}
 
 	return nil
 }
 
-// Read: GET /security/config
 func resourceSecurityConfigRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
-	urlStr := fmt.Sprintf("%s/security/config", client.Endpoint)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	res, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerGetSecurityConfig(ctx).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
+		return diag.FromErr(apiError("read security config", httpResp, err))
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to read security config: status %d, body: %s", resp.StatusCode, string(body))
+	var cfg wasabi.SecurityConfiguration
+	if res != nil {
+		if rawData, ok := res.AdditionalProperties["data"]; ok {
+			if b, err := json.Marshal(rawData); err == nil {
+				_ = json.Unmarshal(b, &cfg)
+			}
+		}
 	}
 
-	var result struct {
-		Data struct {
-			AuthTokenExpTimeout int    `json:"auth_token_exp_timeout"`
-			RBACMode            string `json:"rbac_mode"`
-		} `json:"data"`
-		Error int `json:"error"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return diag.Errorf("failed to parse security config response: %v", err)
-	}
-
-	if result.Error != 0 {
-		return diag.Errorf("security config returned error code %d", result.Error)
-	}
-
-	_ = d.Set("auth_token_exp_timeout", result.Data.AuthTokenExpTimeout)
-	_ = d.Set("rbac_mode", result.Data.RBACMode)
+	_ = d.Set("auth_token_exp_timeout", int(cfg.GetAuthTokenExpTimeout()))
+	_ = d.Set("rbac_mode", cfg.GetRbacMode())
 
 	if d.Id() == "" {
 		d.SetId("security_config")
@@ -177,40 +132,24 @@ func resourceSecurityConfigRead(ctx context.Context, d *schema.ResourceData, met
 	return diags
 }
 
-// Update: PUT /security/config
 func resourceSecurityConfigUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	return resourceSecurityConfigCreate(ctx, d, meta)
 }
 
-// Delete: DELETE /security/config (restore defaults)
 func resourceSecurityConfigDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
-	urlStr := fmt.Sprintf("%s/security/config", client.Endpoint)
-
-	req, err := http.NewRequestWithContext(ctx, "DELETE", urlStr, nil)
+	_, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerDeleteSecurityConfig(ctx).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
+		return diag.FromErr(apiError("restore default security config", httpResp, err))
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to restore default security config: status %d, body: %s", resp.StatusCode, string(body))
-	}
+	// Restoring default security config also revokes previously issued JWTs.
+	client.InvalidateToken()
 
-	// { "message": "Configuration was successfully updated", "error": 0 }
 	d.SetId("")
 	return diags
 }

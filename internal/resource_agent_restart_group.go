@@ -1,25 +1,20 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// resourceAgentRestartGroup models an action that restarts all agents
-// belonging to a specific group via PUT /agents/group/{group_id}/restart.
+// resourceAgentRestartGroup restarts all agents in a group via
+// PUT /agents/group/{group_id}/restart.
 func resourceAgentRestartGroup() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceAgentRestartGroupCreate,
 		ReadContext:   resourceAgentRestartGroupRead,
-		// One-shot action – no Update
 		DeleteContext: resourceAgentRestartGroupDelete,
 
 		Schema: map[string]*schema.Schema{
@@ -67,63 +62,30 @@ func resourceAgentRestartGroupCreate(ctx context.Context, d *schema.ResourceData
 		return diag.Errorf("group_id must not be empty")
 	}
 
-	urlStr := fmt.Sprintf("%s/agents/group/%s/restart", client.Endpoint, groupID)
-	bodyBytes, err := json.Marshal(map[string]interface{}{})
-	if err != nil {
-		return diag.FromErr(err)
+	_, httpResp, err := client.API.AgentsAPI.
+		ApiControllersAgentControllerRestartAgentsByGroup(ctx, groupID).
+		Execute()
+	env, envErr := readActionEnvelope(fmt.Sprintf("restart agents in group '%s'", groupID), httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "PUT", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
-	}
+	_ = d.Set("message", env.Message)
+	_ = d.Set("total_affected", env.Data.TotalAffected)
+	_ = d.Set("total_failed", env.Data.TotalFailed)
+	_ = d.Set("error_code", env.Error)
 
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to restart agents in group '%s': status %d, body: %s", groupID, resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Data struct {
-			TotalAffected int    `json:"total_affected_items"`
-			TotalFailed   int    `json:"total_failed_items"`
-			Message       string `json:"message"`
-			Error         int    `json:"error"`
-		} `json:"data"`
-	}
-
-	_ = json.Unmarshal(respBody, &result)
-
-	_ = d.Set("message", result.Data.Message)
-	_ = d.Set("total_affected", result.Data.TotalAffected)
-	_ = d.Set("total_failed", result.Data.TotalFailed)
-	_ = d.Set("error_code", result.Data.Error)
-	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
-	d.SetId(fmt.Sprintf("%s-%s", groupID, time.Now().UTC().Format("20060102T150405Z")))
-
+	now := time.Now().UTC()
+	_ = d.Set("timestamp", now.Format(time.RFC3339))
+	d.SetId(fmt.Sprintf("%s-%s", groupID, now.Format("20060102T150405Z")))
 	return diags
 }
 
 func resourceAgentRestartGroupRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
+	return nil
 }
 
 func resourceAgentRestartGroupDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
 	d.SetId("")
-	return diags
+	return nil
 }

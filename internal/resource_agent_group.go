@@ -1,13 +1,8 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -15,42 +10,27 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// resourceAgentGroup manages assignment of Wazuh agents to groups.
-//
-// It supports two modes:
-//
-// 1) Per-agent mode (single agent):
-//   - PUT    /agents/{agent_id}/group/{group_id}   (Create)
-//   - DELETE /agents/{agent_id}/group/{group_id}   (Delete)
-//
-// 2) Bulk mode (multiple or all agents), when agent_id is NOT set:
-//   - PUT    /agents/group?group_id=...&agents_list=...&force_single_group=...
-//   - DELETE /agents/group?group_id=...&agents_list=...
-//
-// This resource models either:
-//   - "agent X is a member of group Y"  (per-agent), or
-//   - "a set of agents (or all) has been assigned/removed to/from group Y" (bulk).
+// resourceAgentGroup manages assignment of Wazuh agents to groups:
+//   - Per-agent mode: PUT/DELETE /agents/{agent_id}/group/{group_id}
+//   - Bulk mode:      PUT/DELETE /agents/group
+//   - Drift check:    GET /agents (verifies agent membership in group_id)
 func resourceAgentGroup() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceAgentGroupCreate,
 		ReadContext:   resourceAgentGroupRead,
 		DeleteContext: resourceAgentGroupDelete,
 
-		Schema: map[string]*schema.Schema{
-			// ---- Inputs ----
+		Importer: &schema.ResourceImporter{
+			StateContext: resourceAgentGroupImport,
+		},
 
-			// Single-agent mode: set this to target a specific agent.
-			// Bulk mode: leave empty, use agents_list instead.
+		Schema: map[string]*schema.Schema{
 			"agent_id": {
 				Type:        schema.TypeString,
 				Optional:    true,
 				ForceNew:    true,
 				Description: "Wazuh agent ID (e.g. \"001\"). If set, per-agent endpoints are used. If omitted, bulk /agents/group endpoints are used.",
 			},
-
-			// Bulk mode: list of agents to assign/remove to/from a group via /agents/group.
-			// If omitted in Create, Wazuh API assigns ALL agents to the group.
-			// In Delete (bulk), agents_list is required.
 			"agents_list": {
 				Type:        schema.TypeList,
 				Optional:    true,
@@ -58,15 +38,12 @@ func resourceAgentGroup() *schema.Resource {
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "List of agent IDs for bulk operations via /agents/group. If agent_id is set, this is ignored.",
 			},
-
 			"group_id": {
 				Type:        schema.TypeString,
 				Required:    true,
 				ForceNew:    true,
 				Description: "Wazuh group ID (group name) used in the assignment/removal operation.",
 			},
-
-			// For per-agent and bulk assign operations.
 			"force_single_group": {
 				Type:        schema.TypeBool,
 				Optional:    true,
@@ -74,9 +51,6 @@ func resourceAgentGroup() *schema.Resource {
 				ForceNew:    true,
 				Description: "If true, removes the agent(s) from all groups they belong to and assigns them only to the specified group.",
 			},
-
-			// ---- Computed outputs (from Wazuh API) ----
-
 			"message": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -106,10 +80,6 @@ func resourceAgentGroup() *schema.Resource {
 	}
 }
 
-// Create:
-//
-// - If agent_id is set  => PUT /agents/{agent_id}/group/{group_id}?force_single_group=...
-// - If agent_id is empty => PUT /agents/group?group_id=...&agents_list=...&force_single_group=...
 func resourceAgentGroupCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
@@ -122,115 +92,133 @@ func resourceAgentGroupCreate(ctx context.Context, d *schema.ResourceData, meta 
 		return diag.Errorf("group_id must not be empty")
 	}
 
-	// Minimal body for endpoints that expect JSON
-	bodyBytes, err := json.Marshal(map[string]interface{}{})
-	if err != nil {
-		return diag.FromErr(err)
-	}
+	var msg string
+	var affected, failed, errCode int
 
-	var urlStr string
-
-	// Per-agent mode
 	if agentID != "" {
-		urlStr = fmt.Sprintf("%s/agents/%s/group/%s", client.Endpoint, agentID, groupID)
+		req := client.API.AgentsAPI.ApiControllersAgentControllerPutAgentSingleGroup(ctx, agentID, groupID)
 		if forceSingle {
-			urlStr = urlStr + "?force_single_group=true"
+			req = req.ForceSingleGroup(true)
 		}
+		_, httpResp, err := req.Execute()
+		env, envErr := readActionEnvelope(fmt.Sprintf("assign agent '%s' to group '%s'", agentID, groupID), httpResp, err)
+		if envErr != nil {
+			return diag.FromErr(envErr)
+		}
+		msg = env.Message
+		affected = env.Data.TotalAffected
+		failed = env.Data.TotalFailed
+		errCode = env.Error
+		if affected == 0 && errCode == 0 {
+			affected = 1
+		}
+		d.SetId(fmt.Sprintf("%s-%s", agentID, groupID))
 	} else {
-		// Bulk mode: /agents/group
-		urlStr = fmt.Sprintf("%s/agents/group", client.Endpoint)
-		q := url.Values{}
-		q.Set("group_id", groupID)
-
+		req := client.API.AgentsAPI.ApiControllersAgentControllerPutMultipleAgentSingleGroup(ctx).GroupId(groupID)
 		if v, ok := d.GetOk("agents_list"); ok {
-			raw := v.([]interface{})
-			if len(raw) > 0 {
-				ids := make([]string, 0, len(raw))
-				for _, r := range raw {
-					if s, ok := r.(string); ok && strings.TrimSpace(s) != "" {
-						ids = append(ids, strings.TrimSpace(s))
-					}
-				}
-				if len(ids) > 0 {
-					q.Set("agents_list", strings.Join(ids, ","))
-				}
+			if ids := expandStringList(v.([]interface{})); len(ids) > 0 {
+				req = req.AgentsList(ids)
 			}
 		}
-		// If agents_list is not set in Create, Wazuh will assign ALL agents to the group.
-
 		if forceSingle {
-			q.Set("force_single_group", "true")
+			req = req.ForceSingleGroup(true)
 		}
-
-		if enc := q.Encode(); enc != "" {
-			urlStr = urlStr + "?" + enc
+		_, httpResp, err := req.Execute()
+		env, envErr := readActionEnvelope(fmt.Sprintf("assign agents to group '%s'", groupID), httpResp, err)
+		if envErr != nil {
+			return diag.FromErr(envErr)
 		}
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "PUT", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to assign agents to group '%s': status %d, body: %s",
-			groupID, resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Data struct {
-			TotalAffected int    `json:"total_affected_items"`
-			TotalFailed   int    `json:"total_failed_items"`
-			Message       string `json:"message"`
-			Error         int    `json:"error"`
-		} `json:"data"`
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-
-	_ = json.Unmarshal(respBody, &result)
-
-	msg := result.Data.Message
-	if msg == "" {
-		msg = result.Message
-	}
-
-	errCode := result.Data.Error
-	if errCode == 0 && result.Error != 0 {
-		errCode = result.Error
+		msg = env.Message
+		affected = env.Data.TotalAffected
+		failed = env.Data.TotalFailed
+		errCode = env.Error
+		d.SetId(fmt.Sprintf("%s-%s", groupID, time.Now().UTC().Format("20060102T150405Z")))
 	}
 
 	_ = d.Set("message", msg)
-	_ = d.Set("total_affected", result.Data.TotalAffected)
-	_ = d.Set("total_failed", result.Data.TotalFailed)
+	_ = d.Set("total_affected", affected)
+	_ = d.Set("total_failed", failed)
 	_ = d.Set("error_code", errCode)
 	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
-
-	if agentID != "" {
-		d.SetId(fmt.Sprintf("%s-%s", agentID, groupID))
-	} else {
-		d.SetId(fmt.Sprintf("%s-%s", groupID, time.Now().UTC().Format("20060102T150405Z")))
-	}
 
 	return diags
 }
 
+// Read checks Wazuh to detect out-of-band removal of the agent(s) from group_id.
 func resourceAgentGroupRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	client := meta.(*APIClient)
 	var diags diag.Diagnostics
+
+	groupID := strings.TrimSpace(d.Get("group_id").(string))
+	agentID := strings.TrimSpace(d.Get("agent_id").(string))
+	if groupID == "" {
+		d.SetId("")
+		return diags
+	}
+
+	if agentID != "" {
+		res, httpResp, err := client.API.AgentsAPI.
+			ApiControllersAgentControllerGetAgents(ctx).
+			AgentsList([]string{agentID}).
+			Execute()
+		if err != nil {
+			if isNotFoundResponse(httpResp, err) {
+				d.SetId("")
+				return diags
+			}
+			return diag.FromErr(apiError(fmt.Sprintf("read agent '%s' group membership", agentID), httpResp, err))
+		}
+		if res == nil || res.Data == nil || len(res.Data.GetAffectedItems()) == 0 {
+			d.SetId("")
+			return diags
+		}
+		inGroup := false
+		for _, g := range res.Data.GetAffectedItems()[0].Group {
+			if g == groupID {
+				inGroup = true
+				break
+			}
+		}
+		if !inGroup {
+			d.SetId("")
+		}
+		return diags
+	}
+
+	// Bulk mode with explicit agents_list: verify all listed agents remain in group_id.
+	if v, ok := d.GetOk("agents_list"); ok {
+		ids := expandStringList(v.([]interface{}))
+		if len(ids) > 0 {
+			res, httpResp, err := client.API.AgentsAPI.
+				ApiControllersAgentControllerGetAgents(ctx).
+				AgentsList(ids).
+				Execute()
+			if err != nil {
+				if isNotFoundResponse(httpResp, err) {
+					d.SetId("")
+					return diags
+				}
+				return diag.FromErr(apiError(fmt.Sprintf("read bulk agents membership in group '%s'", groupID), httpResp, err))
+			}
+			matched := make([]string, 0, len(ids))
+			if res != nil && res.Data != nil {
+				for _, a := range res.Data.GetAffectedItems() {
+					for _, g := range a.Group {
+						if g == groupID {
+							matched = append(matched, a.GetId())
+							break
+						}
+					}
+				}
+			}
+			if len(matched) == 0 {
+				d.SetId("")
+			} else if len(matched) < len(ids) {
+				_ = d.Set("agents_list", matched)
+			}
+		}
+	}
+
 	return diags
 }
 
@@ -240,107 +228,78 @@ func resourceAgentGroupDelete(ctx context.Context, d *schema.ResourceData, meta 
 
 	agentID := strings.TrimSpace(d.Get("agent_id").(string))
 	groupID := strings.TrimSpace(d.Get("group_id").(string))
-
 	if groupID == "" {
 		d.SetId("")
 		return diags
 	}
 
-	var urlStr string
-	var req *http.Request
-	var err error
+	var msg string
+	var affected, failed, errCode int
 
 	if agentID != "" {
-		urlStr = fmt.Sprintf("%s/agents/%s/group/%s", client.Endpoint, agentID, groupID)
-		req, err = http.NewRequestWithContext(ctx, "DELETE", urlStr, nil)
-		if err != nil {
-			return diag.FromErr(err)
+		_, httpResp, err := client.API.AgentsAPI.
+			ApiControllersAgentControllerDeleteSingleAgentSingleGroup(ctx, agentID, groupID).
+			Execute()
+		if err == nil || !isNotFoundResponse(httpResp, err) {
+			env, envErr := readActionEnvelope(fmt.Sprintf("remove agent '%s' from group '%s'", agentID, groupID), httpResp, err)
+			if envErr != nil {
+				return diag.FromErr(envErr)
+			}
+			msg = env.Message
+			affected = env.Data.TotalAffected
+			failed = env.Data.TotalFailed
+			errCode = env.Error
+			if affected == 0 && errCode == 0 {
+				affected = 1
+			}
 		}
 	} else {
-		urlStr = fmt.Sprintf("%s/agents/group", client.Endpoint)
-		q := url.Values{}
-		q.Set("group_id", groupID)
-
 		v, ok := d.GetOk("agents_list")
 		if !ok {
 			return diag.Errorf("agents_list must be provided for bulk delete when agent_id is not set")
 		}
-		raw := v.([]interface{})
-		if len(raw) == 0 {
-			return diag.Errorf("agents_list must not be empty for bulk delete when agent_id is not set")
-		}
-
-		ids := make([]string, 0, len(raw))
-		for _, r := range raw {
-			if s, ok := r.(string); ok && strings.TrimSpace(s) != "" {
-				ids = append(ids, strings.TrimSpace(s))
-			}
-		}
+		ids := expandStringList(v.([]interface{}))
 		if len(ids) == 0 {
 			return diag.Errorf("agents_list must contain at least one non-empty agent ID for bulk delete")
 		}
-		q.Set("agents_list", strings.Join(ids, ","))
 
-		if enc := q.Encode(); enc != "" {
-			urlStr = urlStr + "?" + enc
+		_, httpResp, err := client.API.AgentsAPI.
+			ApiControllersAgentControllerDeleteMultipleAgentSingleGroup(ctx).
+			GroupId(groupID).
+			AgentsList(ids).
+			Execute()
+		if err == nil || !isNotFoundResponse(httpResp, err) {
+			env, envErr := readActionEnvelope(fmt.Sprintf("remove agents from group '%s'", groupID), httpResp, err)
+			if envErr != nil {
+				return diag.FromErr(envErr)
+			}
+			msg = env.Message
+			affected = env.Data.TotalAffected
+			failed = env.Data.TotalFailed
+			errCode = env.Error
 		}
-
-		req, err = http.NewRequestWithContext(ctx, "DELETE", urlStr, nil)
-		if err != nil {
-			return diag.FromErr(err)
-		}
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if agentID != "" {
-			return diag.Errorf("failed to remove agent '%s' from group '%s': status %d, body: %s",
-				agentID, groupID, resp.StatusCode, string(respBody))
-		}
-		return diag.Errorf("failed to remove agents from group '%s': status %d, body: %s",
-			groupID, resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Data struct {
-			TotalAffected int    `json:"total_affected_items"`
-			TotalFailed   int    `json:"total_failed_items"`
-			Message       string `json:"message"`
-			Error         int    `json:"error"`
-		} `json:"data"`
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-	_ = json.Unmarshal(respBody, &result)
-
-	msg := result.Data.Message
-	if msg == "" {
-		msg = result.Message
-	}
-
-	errCode := result.Data.Error
-	if errCode == 0 && result.Error != 0 {
-		errCode = result.Error
 	}
 
 	_ = d.Set("message", msg)
-	_ = d.Set("total_affected", result.Data.TotalAffected)
-	_ = d.Set("total_failed", result.Data.TotalFailed)
+	_ = d.Set("total_affected", affected)
+	_ = d.Set("total_failed", failed)
 	_ = d.Set("error_code", errCode)
 	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
 
 	d.SetId("")
 	return diags
+}
+
+// Import single-agent membership via "agent_id:group_id".
+func resourceAgentGroupImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
+	parts := strings.SplitN(d.Id(), ":", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		return nil, fmt.Errorf("expected import ID in format 'agent_id:group_id', got %q", d.Id())
+	}
+	agentID := strings.TrimSpace(parts[0])
+	groupID := strings.TrimSpace(parts[1])
+	_ = d.Set("agent_id", agentID)
+	_ = d.Set("group_id", groupID)
+	d.SetId(fmt.Sprintf("%s-%s", agentID, groupID))
+	return []*schema.ResourceData{d}, nil
 }

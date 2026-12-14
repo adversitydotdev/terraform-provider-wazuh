@@ -11,6 +11,11 @@ jobs:
       - name: ⬇️ Checkout code
         uses: actions/checkout@v4
 
+      - name: 🔧 Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
       - name: ⚙️ Build local provider
         run: make build
 
@@ -119,6 +124,7 @@ jobs:
             "manager_configuration"
             "rule"
             "syscheck"
+            "rootcheck"
             "agent_group"
             "agent_reconnect"
             "agent_restart"
@@ -128,7 +134,7 @@ jobs:
             "security_config"
             "security_rule_policy_role_user"
             "agent"
-            "rootcheck"
+            "data_sources"
           )
 
           for dir in "${FULL_CYCLE_DIRS[@]}"; do

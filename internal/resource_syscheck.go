@@ -1,13 +1,8 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
@@ -16,14 +11,13 @@ import (
 
 // resourceSyscheck manages Wazuh file integrity monitoring (FIM/Syscheck)
 // for a specific agent via:
-// - PUT    /syscheck            (run scan with agents_list)
-// - GET    /syscheck/{agent_id} (get findings summary)
-// - DELETE /syscheck/{agent_id} (clear results, only for older agents)
+//   - PUT    /syscheck            (run scan with agents_list)
+//   - GET    /syscheck/{agent_id} (get findings summary)
+//   - DELETE /syscheck/{agent_id} (clear results, only for older agents)
 func resourceSyscheck() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceSyscheckCreate,
 		ReadContext:   resourceSyscheckRead,
-		// No UpdateContext (all fields are ForceNew or Computed)
 		DeleteContext: resourceSyscheckDelete,
 
 		Importer: &schema.ResourceImporter{
@@ -37,8 +31,6 @@ func resourceSyscheck() *schema.Resource {
 				ForceNew:    true,
 				Description: "Wazuh agent ID (e.g. '001') for which syscheck (FIM) is managed.",
 			},
-
-			// --- Scan result (PUT /syscheck) ---
 			"scan_message": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -54,8 +46,6 @@ func resourceSyscheck() *schema.Resource {
 				Computed:    true,
 				Description: "Number of agents where starting the syscheck scan failed.",
 			},
-
-			// --- Results summary (GET /syscheck/{agent_id}) ---
 			"results_message": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -71,7 +61,6 @@ func resourceSyscheck() *schema.Resource {
 				Computed:    true,
 				Description: "Number of failed items when retrieving FIM findings.",
 			},
-
 			"last_scan_timestamp": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -81,175 +70,85 @@ func resourceSyscheck() *schema.Resource {
 	}
 }
 
-// Create: run FIM scan for the agent via PUT /syscheck?agents_list=agent_id
 func resourceSyscheckCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
-	var diags diag.Diagnostics
-
 	agentID := d.Get("agent_id").(string)
 
-	// Build URL: /syscheck?agents_list=001
-	urlStr := fmt.Sprintf("%s/syscheck", client.Endpoint)
-	query := url.Values{}
-	query.Set("agents_list", agentID)
-	if q := query.Encode(); q != "" {
-		urlStr = urlStr + "?" + q
+	_, httpResp, err := client.API.SyscheckAPI.
+		ApiControllersSyscheckControllerPutSyscheck(ctx).
+		AgentsList([]string{agentID}).
+		Execute()
+	env, envErr := readActionEnvelope(fmt.Sprintf("start syscheck scan for agent '%s'", agentID), httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
+	}
+	if env.Error != 0 {
+		return diag.Errorf("Wazuh API returned error %d when starting syscheck scan: %s", env.Error, env.Message)
 	}
 
-	// Body can be an empty JSON object
-	bodyBytes, err := json.Marshal(map[string]interface{}{})
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req, err := http.NewRequest("PUT", urlStr, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to start syscheck scan for agent '%s': status %d, body: %s", agentID, resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Data struct {
-			TotalAffected int `json:"total_affected_items"`
-			TotalFailed   int `json:"total_failed_items"`
-		} `json:"data"`
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-
-	_ = json.Unmarshal(respBody, &result)
-
-	if result.Error != 0 {
-		return diag.Errorf("Wazuh API returned error while starting syscheck scan: %s", string(respBody))
-	}
-
-	_ = d.Set("scan_message", result.Message)
-	_ = d.Set("scan_total_affected", result.Data.TotalAffected)
-	_ = d.Set("scan_total_failed", result.Data.TotalFailed)
+	_ = d.Set("scan_message", env.Message)
+	_ = d.Set("scan_total_affected", env.Data.TotalAffected)
+	_ = d.Set("scan_total_failed", env.Data.TotalFailed)
 	_ = d.Set("last_scan_timestamp", time.Now().UTC().Format(time.RFC3339))
 
-	// agent_id is the resource ID
 	d.SetId(agentID)
-
-	return diags
+	return resourceSyscheckRead(ctx, d, meta)
 }
 
-// Read: get FIM findings summary via GET /syscheck/{agent_id}
 func resourceSyscheckRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
 	agentID := d.Id()
-	urlStr := fmt.Sprintf("%s/syscheck/%s", client.Endpoint, agentID)
-
-	req, err := http.NewRequest("GET", urlStr, nil)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode == http.StatusNotFound {
-		// No syscheck data for this agent
-		d.SetId("")
+	if agentID == "" {
 		return diags
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to read syscheck results for agent '%s': status %d, body: %s", agentID, resp.StatusCode, string(body))
+	_, httpResp, err := client.API.SyscheckAPI.
+		ApiControllersSyscheckControllerGetSyscheckAgent(ctx, agentID).
+		Execute()
+	if err != nil && isNotFoundResponse(httpResp, err) {
+		d.SetId("")
+		return diags
+	}
+	env, envErr := readActionEnvelope(fmt.Sprintf("read syscheck results for agent '%s'", agentID), httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
 	}
 
-	var result struct {
-		Data struct {
-			TotalAffected int `json:"total_affected_items"`
-			TotalFailed   int `json:"total_failed_items"`
-		} `json:"data"`
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return diag.Errorf("failed to parse syscheck results for agent '%s': %v", agentID, err)
-	}
-
-	if result.Error != 0 {
-		return diag.Errorf("Wazuh API returned error when getting syscheck results: %s", string(body))
-	}
-
-	_ = d.Set("results_message", result.Message)
-	_ = d.Set("results_total_affected", result.Data.TotalAffected)
-	_ = d.Set("results_total_failed", result.Data.TotalFailed)
 	_ = d.Set("agent_id", agentID)
-
+	_ = d.Set("results_message", env.Message)
+	_ = d.Set("results_total_affected", env.Data.TotalAffected)
+	_ = d.Set("results_total_failed", env.Data.TotalFailed)
 	return diags
 }
 
-// Delete: clear FIM scan results for the agent via DELETE /syscheck/{agent_id}
-// (only applies for agents < 3.12.0; for newer agents, API may be a no-op but should still return success)
 func resourceSyscheckDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
 	agentID := d.Id()
-	urlStr := fmt.Sprintf("%s/syscheck/%s", client.Endpoint, agentID)
-
-	req, err := http.NewRequest("DELETE", urlStr, nil)
-	if err != nil {
-		return diag.FromErr(err)
+	if agentID == "" {
+		d.SetId("")
+		return diags
 	}
 
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-
-	// Treat 404 as "already cleared"
-	if resp.StatusCode != http.StatusNotFound && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-		return diag.Errorf("failed to clear syscheck database for agent '%s': status %d, body: %s", agentID, resp.StatusCode, string(respBody))
+	_, httpResp, err := client.API.SyscheckAPI.
+		ApiControllersSyscheckControllerDeleteSyscheckAgent(ctx, agentID).
+		Execute()
+	if err != nil && !isNotFoundResponse(httpResp, err) {
+		// On modern Wazuh agents (>= 3.12), DELETE /syscheck/{agent_id} may be unsupported
+		// or return non-fatal errors; preserve existing behavior if 404, else return error.
+		return diag.FromErr(apiError(fmt.Sprintf("clear syscheck results for agent '%s'", agentID), httpResp, err))
 	}
 
 	d.SetId("")
 	return diags
 }
 
-// Import: attach existing agent_id as syscheck-managed resource (no API call)
 func resourceSyscheckImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
-	agentID := d.Id()
-	if err := d.Set("agent_id", agentID); err != nil {
-		return nil, fmt.Errorf("failed to set agent_id during import: %s", err)
+	if err := d.Set("agent_id", d.Id()); err != nil {
+		return nil, fmt.Errorf("failed to set agent_id during import: %w", err)
 	}
 	return []*schema.ResourceData{d}, nil
 }

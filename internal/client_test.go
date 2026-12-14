@@ -1,0 +1,171 @@
+package internal
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+type handlerRoundTripper struct {
+	h http.Handler
+}
+
+func (rt handlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	rt.h.ServeHTTP(rec, req)
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+func newMockAPIClient(t *testing.T, h http.HandlerFunc) *APIClient {
+	t.Helper()
+	client, err := newAPIClientWithTransport(
+		context.Background(),
+		"https://wazuh.mock:55000",
+		"wazuh-wui",
+		"secret",
+		handlerRoundTripper{h: h},
+	)
+	if err != nil {
+		t.Fatalf("newMockAPIClient: %v", err)
+	}
+	return client
+}
+
+func TestAPIClientAutoRefreshOn401(t *testing.T) {
+	var authCalls atomic.Int32
+	var apiCalls atomic.Int32
+	var mu sync.Mutex
+	validToken := "token-1"
+
+	client := newMockAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/security/user/authenticate" {
+			u, p, ok := r.BasicAuth()
+			if !ok || u != "wazuh-wui" || p != "secret" {
+				http.Error(w, "bad creds", http.StatusUnauthorized)
+				return
+			}
+			n := authCalls.Add(1)
+			tok := "token-1"
+			if n > 1 {
+				tok = "token-2"
+			}
+			mu.Lock()
+			validToken = tok
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data":  map[string]any{"token": tok},
+				"error": 0,
+			})
+			return
+		}
+
+		if r.URL.Path == "/" {
+			apiCalls.Add(1)
+			mu.Lock()
+			want := "Bearer " + validToken
+			mu.Unlock()
+			if r.Header.Get("Authorization") != want {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"title":"Unauthorized","detail":"Token expired"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"api_version": "4.14.1",
+					"hostname":    "wazuh.manager",
+				},
+				"error": 0,
+			})
+			return
+		}
+
+		if r.URL.Path == "/rules/files/local_rules.xml" && r.Method == http.MethodPut {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			want := "Bearer " + validToken
+			mu.Unlock()
+			if r.Header.Get("Authorization") != want {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if string(body) != "<group/>" {
+				t.Errorf("replayed body mismatch: got %q", string(body))
+			}
+			_, _ = w.Write([]byte(`{"message":"ok","error":0}`))
+			return
+		}
+
+		http.NotFound(w, r)
+	})
+
+	if authCalls.Load() != 1 {
+		t.Fatalf("expected 1 initial auth call, got %d", authCalls.Load())
+	}
+
+	// Simulate token expiration / revocation on the server side.
+	mu.Lock()
+	validToken = "token-2"
+	mu.Unlock()
+
+	ctx := context.Background()
+	res, httpResp, err := client.API.APIInfoAPI.ApiControllersDefaultControllerDefaultInfo(ctx).Execute()
+	if err != nil {
+		t.Fatalf("DefaultInfo after 401 refresh failed: %v (resp=%v)", err, httpResp)
+	}
+	if got := res.Data.GetApiVersion(); got != "4.14.1" {
+		t.Fatalf("api_version = %q, want 4.14.1", got)
+	}
+	if authCalls.Load() != 2 {
+		t.Fatalf("expected 2 total auth calls after refresh, got %d", authCalls.Load())
+	}
+	if apiCalls.Load() != 2 {
+		t.Fatalf("expected 2 API attempts (401 + retry), got %d", apiCalls.Load())
+	}
+
+	// Verify raw PUT request replays body cleanly after token invalidation.
+	client.InvalidateToken()
+	_, status, err := client.doRawRequest(ctx, http.MethodPut, "/rules/files/local_rules.xml", nil, "application/octet-stream", []byte("<group/>"))
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("doRawRequest failed: status=%d err=%v", status, err)
+	}
+}
+
+func TestIsNotFoundResponseHandlesSimpleApiErrorFallback(t *testing.T) {
+	client := newMockAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/security/user/authenticate" {
+			_, _ = w.Write([]byte(`{"data":{"token":"tok"},"error":0}`))
+			return
+		}
+		// Wazuh returns HTTP 200 with failed_items containing numeric error.code.
+		_, _ = w.Write([]byte(`{
+			"data": {
+				"affected_items": [],
+				"total_affected_items": 0,
+				"total_failed_items": 1,
+				"failed_items": [{
+					"error": {"code": 1701, "message": "Agent does not exist"},
+					"id": ["999"]
+				}]
+			},
+			"message": "No agent keys were obtained",
+			"error": 1
+		}`))
+	})
+
+	_, httpResp, err := client.API.AgentsAPI.ApiControllersAgentControllerGetAgentKey(context.Background(), "999").Execute()
+	if err == nil {
+		t.Fatalf("expected error from SimpleApiError mismatch, got nil")
+	}
+	if !isNotFoundResponse(httpResp, err) {
+		t.Fatalf("expected isNotFoundResponse=true for failed_items with total_affected_items=0; err=%v", err)
+	}
+}

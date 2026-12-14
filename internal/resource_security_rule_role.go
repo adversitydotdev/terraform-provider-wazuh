@@ -1,13 +1,9 @@
 package internal
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,18 +12,19 @@ import (
 )
 
 // resourceSecurityRuleRole manages the relation between a role and security rules:
-//
-//   - POST   /security/roles/{role_id}/rules   (Create)
-//   - DELETE /security/roles/{role_id}/rules   (Delete)
-//
-// It's a one-shot "link/unlink" relation resource, similar to wazuh_policy_role.
+//   - POST   /security/roles/{role_id}/rules (Create)
+//   - GET    /security/roles?role_ids={role_id} (Read / drift check)
+//   - DELETE /security/roles/{role_id}/rules (Delete)
 func resourceSecurityRuleRole() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceSecurityRuleRoleCreate,
 		ReadContext:   resourceSecurityRuleRoleRead,
 		DeleteContext: resourceSecurityRuleRoleDelete,
 
-		// Relationship-type resource → ForceNew on all inputs
+		Importer: &schema.ResourceImporter{
+			StateContext: resourceSecurityRuleRoleImport,
+		},
+
 		Schema: map[string]*schema.Schema{
 			"role_id": {
 				Type:        schema.TypeString,
@@ -42,8 +39,6 @@ func resourceSecurityRuleRole() *schema.Resource {
 				Elem:        &schema.Schema{Type: schema.TypeInt},
 				Description: "List of security rule IDs to link to this role.",
 			},
-
-			// Optional: store some metadata from the response
 			"total_affected": {
 				Type:        schema.TypeInt,
 				Computed:    true,
@@ -73,7 +68,6 @@ func resourceSecurityRuleRole() *schema.Resource {
 	}
 }
 
-// Create: POST /security/roles/{role_id}/rules?rule_ids=1,2,3
 func resourceSecurityRuleRoleCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
@@ -83,143 +77,141 @@ func resourceSecurityRuleRoleCreate(ctx context.Context, d *schema.ResourceData,
 		return diag.Errorf("role_id must not be empty")
 	}
 
-	rawRuleIDs := d.Get("rule_ids").([]interface{})
-	if len(rawRuleIDs) == 0 {
-		return diag.Errorf("rule_ids must not be empty")
+	ruleIDs := expandIntListAsStrings(d.Get("rule_ids").([]interface{}))
+	if len(ruleIDs) == 0 {
+		return diag.Errorf("rule_ids must contain at least one security rule ID")
 	}
 
-	ruleIDStrs := make([]string, 0, len(rawRuleIDs))
-	for _, v := range rawRuleIDs {
-		ruleIDStrs = append(ruleIDStrs, fmt.Sprintf("%v", v))
+	_, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerSetRoleRule(ctx, roleID).
+		RuleIds(ruleIDs).
+		Execute()
+	env, envErr := readActionEnvelope(fmt.Sprintf("link security rules %v to role '%s'", ruleIDs, roleID), httpResp, err)
+	if envErr != nil {
+		return diag.FromErr(envErr)
 	}
 
-	u := fmt.Sprintf("%s/security/roles/%s/rules", client.Endpoint, roleID)
-
-	q := url.Values{}
-	q.Set("rule_ids", strings.Join(ruleIDStrs, ","))
-	if enc := q.Encode(); enc != "" {
-		u = u + "?" + enc
-	}
-
-	bodyBytes, err := json.Marshal(map[string]interface{}{})
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to link security rules to role '%s': status %d, body: %s", roleID, resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Data struct {
-			TotalAffected int `json:"total_affected_items"`
-			TotalFailed   int `json:"total_failed_items"`
-		} `json:"data"`
-		Message string `json:"message"`
-		Error   int    `json:"error"`
-	}
-
-	_ = json.Unmarshal(respBody, &result)
-
-	_ = d.Set("total_affected", result.Data.TotalAffected)
-	_ = d.Set("total_failed", result.Data.TotalFailed)
-	_ = d.Set("message", result.Message)
-	_ = d.Set("error_code", result.Error)
+	_ = d.Set("total_affected", env.Data.TotalAffected)
+	_ = d.Set("total_failed", env.Data.TotalFailed)
+	_ = d.Set("error_code", env.Error)
+	_ = d.Set("message", env.Message)
 	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
 
-	// Make a deterministic ID from role + rule_ids
-	id := fmt.Sprintf("%s:%s", roleID, strings.Join(ruleIDStrs, ","))
-	d.SetId(id)
-
+	d.SetId(fmt.Sprintf("%s:%s", roleID, strings.Join(ruleIDs, ",")))
 	return diags
 }
 
-// Read: no-op – relationship resource, no dedicated GET for this specific mapping
+// Read checks GET /security/roles?role_ids=<role_id> to detect drift when a
+// role is deleted or linked security rules are removed out of band.
 func resourceSecurityRuleRoleRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-	return diags
-}
-
-// Delete: DELETE /security/roles/{role_id}/rules?rule_ids=1,2,3
-func resourceSecurityRuleRoleDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client := meta.(*APIClient)
 	var diags diag.Diagnostics
 
-	id := d.Id()
-	if id == "" {
-		return diags
-	}
-
 	roleID := strings.TrimSpace(d.Get("role_id").(string))
 	if roleID == "" {
-		// fallback: try to parse from ID "roleID:rule1,rule2"
-		parts := strings.SplitN(id, ":", 2)
-		if len(parts) > 0 {
-			roleID = parts[0]
-		}
-	}
-
-	rawRuleIDs := d.Get("rule_ids").([]interface{})
-	if len(rawRuleIDs) == 0 {
-		// If somehow empty, nothing to unlink
 		d.SetId("")
 		return diags
 	}
 
-	ruleIDStrs := make([]string, 0, len(rawRuleIDs))
-	for _, v := range rawRuleIDs {
-		ruleIDStrs = append(ruleIDStrs, fmt.Sprintf("%v", v))
-	}
-
-	u := fmt.Sprintf("%s/security/roles/%s/rules", client.Endpoint, roleID)
-
-	q := url.Values{}
-	q.Set("rule_ids", strings.Join(ruleIDStrs, ","))
-	if enc := q.Encode(); enc != "" {
-		u = u + "?" + enc
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
+	res, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerGetRoles(ctx).
+		RoleIds([]string{roleID}).
+		Limit(1).
+		Execute()
 	if err != nil {
-		return diag.FromErr(err)
+		if isNotFoundResponse(httpResp, err) {
+			d.SetId("")
+			return diags
+		}
+		return diag.FromErr(apiError(fmt.Sprintf("read role '%s' security rules", roleID), httpResp, err))
 	}
 
-	req.Header.Set("Authorization", "Bearer "+client.AuthToken)
-
-	resp, err := client.HTTPClient.Do(req)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return diag.FromErr(err)
+	if res == nil || res.Data == nil || len(res.Data.GetAffectedItems()) == 0 {
+		d.SetId("")
+		return diags
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return diag.Errorf("failed to unlink security rules from role '%s': status %d, body: %s", roleID, resp.StatusCode, string(respBody))
+	actual := extractAdditionalIntSlice(res.Data.GetAffectedItems()[0].AdditionalProperties, "rules")
+	actualSet := make(map[int]bool, len(actual))
+	for _, r := range actual {
+		actualSet[r] = true
 	}
+
+	rawManaged := d.Get("rule_ids").([]interface{})
+	remaining := make([]int, 0, len(rawManaged))
+	for _, r := range rawManaged {
+		if id, ok := r.(int); ok && actualSet[id] {
+			remaining = append(remaining, id)
+		}
+	}
+
+	if len(remaining) == 0 {
+		d.SetId("")
+		return diags
+	}
+	if len(remaining) < len(rawManaged) {
+		_ = d.Set("rule_ids", remaining)
+	}
+	return diags
+}
+
+func resourceSecurityRuleRoleDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	client := meta.(*APIClient)
+	var diags diag.Diagnostics
+
+	roleID := strings.TrimSpace(d.Get("role_id").(string))
+	ruleIDs := expandIntListAsStrings(d.Get("rule_ids").([]interface{}))
+	if roleID == "" || len(ruleIDs) == 0 {
+		d.SetId("")
+		return diags
+	}
+
+	_, httpResp, err := client.API.SecurityAPI.
+		ApiControllersSecurityControllerRemoveRoleRule(ctx, roleID).
+		RuleIds(ruleIDs).
+		Execute()
+	if err == nil || !isNotFoundResponse(httpResp, err) {
+		env, envErr := readActionEnvelope(fmt.Sprintf("unlink security rules %v from role '%s'", ruleIDs, roleID), httpResp, err)
+		if envErr != nil {
+			return diag.FromErr(envErr)
+		}
+		_ = d.Set("total_affected", env.Data.TotalAffected)
+		_ = d.Set("total_failed", env.Data.TotalFailed)
+		_ = d.Set("error_code", env.Error)
+		_ = d.Set("message", env.Message)
+	}
+	_ = d.Set("timestamp", time.Now().UTC().Format(time.RFC3339))
 
 	d.SetId("")
 	return diags
+}
+
+func resourceSecurityRuleRoleImport(ctx context.Context, d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
+	parts := strings.SplitN(d.Id(), ":", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		return nil, fmt.Errorf("expected import ID in format 'role_id:rule_id1,rule_id2', got %q", d.Id())
+	}
+	roleID := strings.TrimSpace(parts[0])
+	rawIDs := strings.Split(parts[1], ",")
+	ruleIDs := make([]int, 0, len(rawIDs))
+	strIDs := make([]string, 0, len(rawIDs))
+	for _, s := range rawIDs {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid rule ID %q in import ID: %w", s, err)
+		}
+		ruleIDs = append(ruleIDs, n)
+		strIDs = append(strIDs, s)
+	}
+	if len(ruleIDs) == 0 {
+		return nil, fmt.Errorf("no valid rule IDs parsed from %q", d.Id())
+	}
+	_ = d.Set("role_id", roleID)
+	_ = d.Set("rule_ids", ruleIDs)
+	d.SetId(fmt.Sprintf("%s:%s", roleID, strings.Join(strIDs, ",")))
+	return []*schema.ResourceData{d}, nil
 }
